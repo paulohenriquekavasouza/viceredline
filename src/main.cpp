@@ -1,0 +1,1190 @@
+// ViceRedline - automatic lock-on for armed vehicles in GTA VI: the vehicle nearest the middle of the screen is handed to
+// the game as its lock-on target, so its own reticle locks it and its own weapons home in on it.
+// First prototype, with diagnostics on: what the game's vehicle weapons fire isn't known yet. Natives only.
+#include <windows.h>
+#include <tlhelp32.h>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <algorithm>
+#include <string>
+#include <vector>
+#include "main.h"
+#include "support.h"
+#include "natives.h"
+
+namespace {
+
+#define VERSION "1.0.1-alpha"
+const float kRange = 1000.f;      // m
+const float kEnter = 0.55f;       // a vehicle is picked only inside this share of the screen around the middle (0 middle .. 1 edge)
+const float kLeave = 0.70f;       // and the lock is let go at once past this one (the gap keeps the border from flickering)
+// Which vehicle wins: the nearest to where you look, measured in how big the vehicle looks (one that covers the crosshair
+// beats a far one beside it), plus kNearWeight x distance / kRange so the nearer one wins a tie.
+const float kBodyRadius = 2.5f;   // m: how big a vehicle looks
+const float kMinSize = 0.04f;     // half-screen-heights: no vehicle looks smaller than this
+const float kNearWeight = 5.f;     // score per kRange of distance: a near vehicle beats a far one a bit more centred (was 0.25)
+const float kAspect = 16.f / 9.f; // ponytail: assumed; read the window's size if ultrawide matters
+const ULONGLONG kScanEvery = 200;  // ms
+// Driving the Police APC (3E44C05A19E2EBBD) (0.11.15): other vehicles are picked only this near (the rest keep kRange),
+// and a lock is let go past kApcLeave, so it does not flicker at the edge.
+const uint64_t kApcModel = 0x3E44C05A19E2EBBDull;
+const uint64_t kRidgwayModel = 0x4F0A932DE35A0E73ull;  // same short range as the APC
+const float kApcRange = 250.f;    // m
+const float kApcLeave = 300.f;    // m
+// Smarter turret vehicles (APC, Ridgway): a vehicle driving at you is a threat and ranks up to kApproachBonus better (full
+// bonus at kApproachFull m/s of closing speed), and a lock within kHoldNear m stays until it is past kLeaveNear of the screen (the
+// turret swings fast up close, so the normal kLeave dropped near locks that were still in front of you).
+const float kApproachBonus = 0.3f, kApproachFull = 20.f;
+const float kHoldNear = 60.f, kLeaveNear = 0.85f;
+
+void log(const char* f, ...) {
+    char line[320] = "[ViceRedline] ";
+    va_list args;
+    va_start(args, f);
+    std::vsnprintf(line + 11, sizeof line - 11, f, args);
+    va_end(args);
+    logLine(line);
+}
+
+// Diagnostics, the hardware-breakpoint watch, the test helpers and hot reload exist only in the dev build (build.bat dev).
+#ifdef VICEREDLINE_DEV
+#define dlog(...) log(__VA_ARGS__)
+#else
+#define dlog(...) ((void)0)
+#endif
+
+bool gameHasFocus() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+uint64_t modelOf(const Entity& e) { return vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, e); }  // GET_ENTITY_MODEL, 64-bit
+
+float dist(const Vector3& a, const Vector3& b) {
+    const float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
+    return std::sqrt(x * x + y * y + z * z);
+}
+
+// The game's own "what is around this ped" list is a managed array: count at +16, entities from +40, 16 bytes each.
+bool readable(uint64_t p, size_t n) {
+    MEMORY_BASIC_INFORMATION mi;
+    if (p < 0x10000 || p + n < p) return false;
+    for (uint64_t q = p & ~0xFFFull; q < p + n; q += 0x1000)
+        if (!VirtualQuery(reinterpret_cast<void*>(q), &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+            (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & 0xEE))
+            return false;
+    return true;
+}
+
+template <class Fill> std::vector<Entity> managedList(Fill fill) {
+    alignas(16) uint64_t buf[8] = {};
+    fill(reinterpret_cast<Any>(buf));
+    std::vector<Entity> out;
+    if (!readable(buf[0], 0x30)) return out;
+    const uint64_t* q = reinterpret_cast<const uint64_t*>(buf[0]);
+    const uint64_t count = q[2];
+    if (count == 0 || count > 512 || !readable(buf[0] + 0x28, size_t(count) * 16)) return out;
+    for (uint64_t i = 0; i < count; ++i) {
+        Entity e;
+        e.a = q[5 + i * 2];
+        e.b = q[6 + i * 2];
+        if (ENTITY::DOES_ENTITY_EXIST(e)) out.push_back(e);
+    }
+    return out;
+}
+
+bool has(const std::vector<Entity>& list, const Entity& e) {
+    for (const Entity& o : list)
+        if (o.a == e.a && o.b == e.b) return true;
+    return false;
+}
+
+// Your list is short, so the lists of the people around are added to it.
+std::vector<Entity> vehiclesAround(const Ped& me, const Vehicle& mine) {
+    std::vector<Entity> out;
+    const auto addFrom = [&](const Entity& ped) {
+        for (const Entity& v : managedList([&](Any b) { PED::GET_PED_NEARBY_VEHICLES(ped, b); }))
+            if (!(v.a == mine.a && v.b == mine.b) && !has(out, v) && ENTITY::IS_ENTITY_A_VEHICLE(v)) out.push_back(v);
+    };
+    addFrom(me);
+    for (const Entity& p : managedList([&](Any b) { PED::GET_PED_NEARBY_PEDS(me, b, -1); })) addFrom(p);
+    return out;
+}
+
+// What is in front of the camera, by line probes around its aim (the middle and two rings, about 1.5 and 3.5 degrees
+// out): the nearby lists come back empty in the air, these see aircraft too. A ped hit counts as its vehicle.
+std::vector<Entity> vehiclesAhead(const Vehicle& mine) {
+    std::vector<Entity> out;
+    const Vector3 from = CAM::GET_GAMEPLAY_CAM_COORD(), rot = CAM::GET_GAMEPLAY_CAM_ROT(2);
+    const float d2r = 0.0174533f;
+    for (int i = 0; i < 17; ++i) {
+        const float ring = i == 0 ? 0.f : (i <= 8 ? 1.5f : 3.5f), a = float(i % 8) * 0.785398f;
+        const float pitch = (rot.x + ring * std::sin(a)) * d2r, yaw = (rot.z + ring * std::cos(a)) * d2r;
+        const Vector3 dir = {-std::sin(yaw) * std::cos(pitch), std::cos(yaw) * std::cos(pitch), std::sin(pitch)};
+        const Vector3 to = {from.x + dir.x * kRange, from.y + dir.y * kRange, from.z + dir.z * kRange};
+        const int h = SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(from, to, -1, mine, 7);
+        alignas(16) uint64_t hit[2] = {}, end[2] = {}, normal[2] = {}, ent[2] = {};
+        const uint32_t st = vh::invoke<uint32_t>(0xAEF704E212175383ull, h, hit, end, normal, ent, FALSE);  // GET_SHAPE_TEST_RESULT
+        if (st != 2 || !(hit[0] & 0xFF)) continue;
+        Entity e;
+        e.a = ent[0]; e.b = ent[1];
+        if (!ENTITY::DOES_ENTITY_EXIST(e)) continue;
+        if (ENTITY::IS_ENTITY_A_PED(e)) e = PED::GET_VEHICLE_PED_IS_USING(e, FALSE);
+        if (ENTITY::DOES_ENTITY_EXIST(e) && ENTITY::IS_ENTITY_A_VEHICLE(e) && !(e.a == mine.a && e.b == mine.b) && !has(out, e))
+            out.push_back(e);
+    }
+    return out;
+}
+
+bool project(const Vector3& at, float& sx, float& sy) {
+    alignas(16) float x[4] = {}, y[4] = {};
+    if (!GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD(at, reinterpret_cast<Any>(x), reinterpret_cast<Any>(y))) return false;
+    sx = x[0]; sy = y[0];
+    return sx >= 0.f && sx <= 1.f && sy >= 0.f && sy <= 1.f;
+}
+
+// Where a point is on the screen: cheb 0 middle .. 1 the screen's edge (the larger of its two axes), off its distance from
+// the middle in half-screen-heights. false: beyond range, behind you or off screen.
+struct Spot { float cheb, off; };
+bool spotOf(const Vector3& at, const Vector3& me, Spot& s) {
+    float sx, sy;
+    if (dist(at, me) > kRange || !project(at, sx, sy)) return false;
+    const float dx = (sx - 0.5f) * 2.f, dy = (sy - 0.5f) * 2.f;
+    s.cheb = (std::max)(std::fabs(dx), std::fabs(dy));
+    s.off = std::sqrt(dx * dx * kAspect * kAspect + dy * dy);
+    return true;
+}
+
+// The weapon of the vehicle you're in, 0 when the game says you hold none.
+uint32_t vehicleWeapon(const Ped& me) {
+    alignas(16) uint64_t out[4] = {};
+    if (!WEAPON::GET_CURRENT_PED_VEHICLE_WEAPON(me, reinterpret_cast<Any>(out))) return 0;
+    return uint32_t(out[0]);
+}
+
+// The game's own lock-on, as read in the executable (build 1794606036 only; nothing is touched on another build).
+// The player's targeting object keeps the candidate in a reference at +0xF68 (pointer at +0xF70); when that holds a
+// valid vehicle, the game locks it (+0xF80) and its reticle goes to it. The candidate is set here through the game's
+// own reference assignment, never by writing the pointer.
+namespace game {
+uintptr_t base = 0;
+using PedOfPlayer = uintptr_t (*)(int);
+using PlayerInfo = uintptr_t (*)(uint32_t);
+using EntityOf = uintptr_t (*)(const Entity*);
+using AssignRef = void (*)(uintptr_t slot, uintptr_t entity);
+
+bool ready() {
+    if (!base && getGameVersion() == 1794606036u) base = reinterpret_cast<uintptr_t>(getGameBase());
+    return base != 0;
+}
+template <class T> T at(uintptr_t rva) { return reinterpret_cast<T>(base + rva); }
+template <class T> T read(uintptr_t p) { return readable(p, sizeof(T)) ? *reinterpret_cast<const T*>(p) : T{}; }
+
+// The player info record: +0x10B0 targeting object, +0x10D0 targeting settings.
+uintptr_t info() {
+    const uintptr_t ped = at<PedOfPlayer>(0x4B0330)(0);
+    if (!readable(ped + 0x9C, 4)) return 0;
+    const uintptr_t p = at<PlayerInfo>(0x4DA6540)(read<uint32_t>(ped + 0x9C));
+    return readable(p + 0x10B0, 0x28) ? p : 0;
+}
+uintptr_t targeting() {
+    const uintptr_t p = info();
+    const uintptr_t t = p ? read<uintptr_t>(p + 0x10B0) : 0;
+    return readable(t + 0xF68, 0x748) ? t : 0;
+}
+// The aim input state (+0xCB2): in a vehicle (targeting mode 6) the game only searches and locks while bit 6 or 7 is
+// set, which its input update sets from the aim control. Rebuilt from input every frame.
+uintptr_t aimInput() {
+    const uintptr_t p = info();
+    const uintptr_t a = p ? read<uintptr_t>(p + 0x10A8) : 0;
+    return readable(a + 0xCB0, 4) ? a : 0;
+}
+uintptr_t pointerOf(const Entity& e) { return ENTITY::DOES_ENTITY_EXIST(e) ? at<EntityOf>(0x350170)(&e) : 0; }
+
+struct Patch { uintptr_t rva; uint8_t off[8], on[8]; };
+
+void store(const Patch& p, bool on) {
+    uint8_t* at_ = at<uint8_t*>(p.rva);
+    DWORD old;
+    if (!VirtualProtect(at_, 8, PAGE_EXECUTE_READWRITE, &old)) return;
+    LONG64 v;
+    memcpy(&v, on ? p.on : p.off, 8);
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(at_), v);
+    VirtualProtect(at_, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at_, 8);
+}
+
+// The camera turning to the lock: 0x142C2FA90 (look-at update, called by 0x14048B700) looks at the locked entity
+// whenever the handle at [[info+0x10C8]+0xFC0] is valid; else at your aim target or straight ahead. Its "handle
+// valid?" test (je at 0x142C2FB5B) becomes an unconditional jmp while the mod has a target, so it never looks at the
+// lock. One atomic 8-byte store (aligned), checked byte for byte first.
+const Patch kCamera = {0x2C2FB58, {0x02, 0x84, 0xC0, 0x74, 0x3E, 0x44, 0x89, 0xF0},
+                                  {0x02, 0x84, 0xC0, 0xEB, 0x3E, 0x44, 0x89, 0xF0}};
+bool cameraHeld = false, cameraBroken = false;
+
+void holdCamera(bool on) {
+    if (on == cameraHeld || cameraBroken || !ready()) return;
+    if (memcmp(at<uint8_t*>(kCamera.rva), cameraHeld ? kCamera.on : kCamera.off, 8)) {
+        cameraBroken = true;
+        log("camera: code not as expected, left alone");
+        return;
+    }
+    store(kCamera, on);
+    cameraHeld = on;
+}
+
+// The game letting go of our lock (APC turrets): each frame 0x1407C7BB0 asks 0x1407C7DD0 whether the lock still suits
+// the targeting mode (5 / 7), and when it says no (mov byte [r9], 1 at 0x1407C7E3D) 0x14012AA80 clears the target
+// (0x1407C89B0), so the reticle sat at state 3. That store becomes a nop while the mod holds a handle.
+const Patch kKeep = {0x7C7E38, {0xE9, 0xB3, 0x3D, 0xD6, 0x02, 0xC6, 0x06, 0x01},
+                                {0xE9, 0xB3, 0x3D, 0xD6, 0x02, 0x0F, 0x1F, 0x00}};
+bool keepHeld = false, keepBroken = false;
+
+// The game's own clear of the target (0x1407C89B0: the "mode 3/4" update at 0x1407C7CA0 and the big state machine at
+// 0x1435201F0 both end there) zeroes the handle and the aim state at 0x1407C8A28 (mov rcx, rbx / call 0x144FDB460), so
+// the reticle was rebuilt every tick and sat at state 3. While the mod holds a handle that spot jumps to the function's
+// own epilogue (0x1407C8B9A) and the handle stays.
+const Patch kClear = {0x7C8A28, {0x48, 0x89, 0xD9, 0xE8, 0x30, 0x2A, 0x81, 0x04},
+                                {0xE9, 0x6D, 0x01, 0x00, 0x00, 0x0F, 0x1F, 0x00}};
+bool clearHeld = false, clearBroken = false;
+
+void holdKeep(bool on) {
+    if (!ready()) return;
+    if (on != keepHeld && !keepBroken) {
+        if (memcmp(at<uint8_t*>(kKeep.rva), keepHeld ? kKeep.on : kKeep.off, 8)) {
+            keepBroken = true;
+            log("keep lock: code not as expected, left alone");
+        } else {
+            store(kKeep, on);
+            keepHeld = on;
+        }
+    }
+    if (on != clearHeld && !clearBroken) {
+        if (memcmp(at<uint8_t*>(kClear.rva), clearHeld ? kClear.on : kClear.off, 8)) {
+            clearBroken = true;
+            log("keep lock: clear code not as expected, left alone");
+        } else {
+            store(kClear, on);
+            clearHeld = on;
+        }
+    }
+}
+
+// The game's vehicle pool (static analysis): the entity pool table at 0x14ABBE7C0 holds pools by kind, vehicles at 2
+// (bits 17-21 of every vehicle handle seen). A pool: +0 storage, +8 slot size, +0xC capacity (700 seen), +0x10 in use,
+// +0x28 per-slot flags (dwords), +0x30 "alive" mask; a slot is alive when (flags & mask) == mask. Slots are 0x100
+// bytes, so the position is not inline at a known place: it is looked for once in your own car's slot, either right
+// there or one pointer away (posPtr), as three floats within 1 m of its coordinates. Calibrated once; retried every
+// 2 s while it fails. The walk itself reads raw memory under SEH, no page queries.
+struct Pool { uintptr_t store = 0, flags = 0; uint32_t size = 0, mask = 0, cap = 0; };
+Pool vehicles;
+bool poolOk = false;
+int posPtr = -1, posOff = -1;  // posPtr < 0: the position is in the slot at posOff
+
+bool alive(uintptr_t ptr) {
+    const Pool& v = vehicles;
+    if (!poolOk || ptr < v.store || (ptr - v.store) % v.size) return false;
+    const uintptr_t i = (ptr - v.store) / v.size;
+    return i < v.cap && (*reinterpret_cast<const uint32_t*>(v.flags + i * 4) & v.mask) == v.mask;
+}
+// The vehicle's position; false if its memory can't be read.
+bool posOf(uintptr_t ptr, Vector3& r) {
+    __try {
+        const uintptr_t p = posPtr < 0 ? ptr : *reinterpret_cast<const uintptr_t*>(ptr + posPtr);
+        if (p < 0x10000) return false;
+        const float* f = reinterpret_cast<const float*>(p + posOff);
+        r.x = f[0]; r.y = f[1]; r.z = f[2];
+        return std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.z);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+bool nearTo(uintptr_t p, const Vector3& at, float within) {
+    const float* f = reinterpret_cast<const float*>(p);
+    Vector3 v{};
+    v.x = f[0]; v.y = f[1]; v.z = f[2];
+    return dist(v, at) < within;
+}
+
+struct Known { uintptr_t ptr; Vector3 at; };
+
+// The first place (in the slot, or one pointer away) holding your car's position that also holds the position of the
+// other vehicles given, so your ped's position (you sit in the car) is not taken for it.
+void checkPool(uintptr_t own, const Vector3& ownAt, const std::vector<Known>& others) {
+    static ULONGLONG tried = 0;
+    if (poolOk || GetTickCount64() - tried < 2000) return;
+    tried = GetTickCount64();
+    const uintptr_t hdr = read<uintptr_t>(base + 0xABBE7C0 + 2 * 8);
+    if (!readable(hdr, 0x40)) { log("vehicle pool: no header"); return; }
+    Pool v;
+    v.store = read<uintptr_t>(hdr);
+    v.size = read<uint32_t>(hdr + 8);
+    v.cap = read<uint32_t>(hdr + 0xC);
+    v.flags = read<uintptr_t>(hdr + 0x28);
+    v.mask = read<uint32_t>(hdr + 0x30);
+    // Only the flags must all be readable; slots not in use may not be committed, so slots are read under SEH.
+    if (v.cap < 16 || v.cap > 0x20000 || v.size < 0x40 || v.size > 0x10000 || !readable(v.flags, v.cap * 4ull)) {
+        log("vehicle pool: header not as expected (storage %llX, slot size %X, capacity %u, flags %s)",
+            static_cast<unsigned long long>(v.store), v.size, v.cap, readable(v.flags, v.cap * 4ull) ? "ok" : "unreadable");
+        return;
+    }
+    vehicles = v;
+    poolOk = true;  // for alive()
+    const bool ownAlive = alive(own);
+    int othersIn = 0;
+    for (const Known& k : others) othersIn += alive(k.ptr) && readable(k.ptr, v.size);
+    poolOk = false;
+    if (!ownAlive || !readable(own, v.size)) { log("vehicle pool: your car is not in it (capacity %u, slot size %X)", v.cap, v.size); return; }
+    const auto fits = [&](int pp, int o) {
+        posPtr = pp; posOff = o;
+        for (const Known& k : others) {
+            Vector3 at{};
+            if (!alive(k.ptr) || !posOf(k.ptr, at) || dist(at, k.at) > 2.f) return false;
+        }
+        return true;
+    };
+    poolOk = true;  // for alive() in fits
+    bool found = false;
+    for (int o = 0; o + 12 <= int(v.size) && !found; o += 4)
+        found = nearTo(own + o, ownAt, 1.f) && fits(-1, o);
+    for (int pp = 0; pp + 8 <= int(v.size) && !found; pp += 8) {
+        const uintptr_t q = *reinterpret_cast<const uintptr_t*>(own + pp);
+        if (q < 0x10000 || (q & 7) || !readable(q, 0x400)) continue;
+        for (int o = 0; o + 12 <= 0x400 && !found; o += 4)
+            found = nearTo(q + o, ownAt, 1.f) && fits(pp, o);
+    }
+    poolOk = found;
+    if (!found) { log("vehicle pool: your car's position not found in its slot (%d other vehicles in the pool)", othersIn); return; }
+    log("vehicle pool in use: capacity %u, slot size %X, position at %s+%X, checked against %d other vehicles", v.cap,
+        v.size, posPtr < 0 ? "slot" : "pointer", posPtr < 0 ? posOff : (posPtr << 16 | posOff), int(others.size()));
+}
+
+#ifdef VICEREDLINE_DEV
+// Who is in a vehicle, read from the vehicle itself instead of the game's seat count (which answers 0 for distant
+// vehicles). Calibrated once while you sit in a car: every place in its slot, or one pointer away, holding your ped's
+// pointer. Diagnostic for now: each place is compared against moving vehicles (surely occupied) and against the game's
+// count, and the numbers are logged.
+struct DrvSpot { int pp, o; bool wide; };  // pp < 0: in the slot itself
+DrvSpot drvSpots[8];
+int drvCount = 0;
+int drvTried = 0;
+struct DrvStat { int yy = 0, yn = 0, ny = 0, nn = 0, movedMiss = 0, movedHit = 0, farYes = 0, farNo = 0; };
+DrvStat drvStat[8];
+
+bool pedAt(uintptr_t p, uintptr_t ped) {  // ped: a pointer (8 bytes) or, when it fits in 32 bits, the game handle (4 bytes)
+    __try { return ped > 0xFFFFFFFFull ? *reinterpret_cast<const uintptr_t*>(p) == ped : *reinterpret_cast<const uint32_t*>(p) == uint32_t(ped); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void calibDriver(uintptr_t own, uintptr_t ped) {
+    if (drvTried >= 2 || !poolOk || !ped) return;
+    ++drvTried;
+    for (int o = 0; o + 4 <= int(vehicles.size) && drvCount < 8; o += 4)
+        if (pedAt(own + o, ped)) drvSpots[drvCount++] = {-1, o, ped > 0xFFFFFFFFull};
+    for (int pp = 0; pp + 8 <= int(vehicles.size) && drvCount < 8; pp += 8) {
+        const uintptr_t q = *reinterpret_cast<const uintptr_t*>(own + pp);
+        if (q < 0x10000 || (q & 7) || !readable(q, 0x800)) continue;
+        for (int o = 0; o + 4 <= 0x800 && drvCount < 8; o += 4)
+            if (pedAt(q + o, ped)) drvSpots[drvCount++] = {pp, o, ped > 0xFFFFFFFFull};
+    }
+    log("driver: %d places hold your ped in your car's slot", drvCount);
+    for (int i = 0; i < drvCount; ++i) log("driver: place %d at %s+%X", i, drvSpots[i].pp < 0 ? "slot" : "pointer", drvSpots[i].pp < 0 ? drvSpots[i].o : (drvSpots[i].pp << 16 | drvSpots[i].o));
+}
+uintptr_t drvValue(uintptr_t ptr, const DrvSpot& s) {
+    __try {
+        const uintptr_t b = s.pp < 0 ? ptr : *reinterpret_cast<const uintptr_t*>(ptr + s.pp);
+        if (b < 0x10000) return 0;
+        return s.wide ? *reinterpret_cast<const uintptr_t*>(b + s.o) : *reinterpret_cast<const uint32_t*>(b + s.o);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+// moving: surely occupied; gameSays: the game's seat count; far: beyond 150 m.
+void sampleDriver(uintptr_t ptr, bool moving, bool gameSays, bool distant) {
+    for (int i = 0; i < drvCount; ++i) {
+        const uintptr_t v = drvValue(ptr, drvSpots[i]);
+        const bool f = drvSpots[i].wide ? v > 0x10000 : (v != 0 && (v & 0x1FFFF) != 0x1FFFF);
+        DrvStat& t = drvStat[i];
+        if (moving) ++(f ? t.movedHit : t.movedMiss);
+        else ++(f ? (gameSays ? t.yy : t.yn) : (gameSays ? t.ny : t.nn));
+        if (!moving && !gameSays && distant) ++(f ? t.farYes : t.farNo);  // the game says empty, distant away: the case to fix
+    }
+}
+#endif
+}  // namespace game
+
+// Offers the mod's pick to the game as its lock-on candidate, and takes it back when there is none.
+// The reticle's lock-on (static analysis, 2026-12-17): the HUD's sfLockOn comes from 0x1407C7F20, which shows a lock
+// only while the handle at [[playerInfo+0x10C8]+0xFC0] (kind byte at +0x1010) is valid, and picks 0 / 1 / 2 (white,
+// yellow, red) from how long it has been valid ([[playerInfo+0x10B8]+0xE1C], counted by 0x140955430) against the
+// weapon's lock time. That handle is what the jets' chases fill; the player's targeting object (+0x10B0) is not used
+// for it. The mod's vehicle goes there as a handle, made by the game's own 0x140A51600 (pointer -> handle).
+uint32_t handleOf(uintptr_t entity) {
+    alignas(16) uint8_t desc[0x120] = {};
+    *reinterpret_cast<uint32_t*>(desc + 0x60) = 0x1FFFF;  // "none", as the game's descriptors start
+    game::at<void (*)(void*, uintptr_t)>(0xA51600)(desc, entity);
+    return *reinterpret_cast<uint32_t*>(desc + 0x60);
+}
+
+// Whether someone is in the vehicle (a seat, the driver's included): the game's own count behind
+// GET_VEHICLE_NUMBER_OF_PASSENGERS, 0x1411F9EB0(seats, include driver, include dead, mode, out), on the seats of the
+// vehicle's id (0x144EB3780([vehicle+0x9C]) + 0x40). Comes back 0 for distant vehicles, so moving ones count too.
+#ifdef VICEREDLINE_DEV
+int seatsNone[2], seatsSome[2], seatsCounted[2];  // [near, distant]: no seat object / seat object / counted someone
+bool occFar = false;
+float occDist = 1e9f;
+#endif
+bool occupied(uintptr_t vehicle) {
+    using Seats = uintptr_t (*)(uint32_t);
+    using Count = int (*)(uintptr_t, uint8_t, uint8_t, uint8_t, void*);
+    uint32_t id;
+    __try { id = *reinterpret_cast<const uint32_t*>(vehicle + 0x9C); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    const uintptr_t seats = game::at<Seats>(0x4EB3780)(id);
+#ifdef VICEREDLINE_DEV
+    ++(seats ? seatsSome : seatsNone)[occFar];
+#endif
+    if (!seats) return false;
+    // mode 0 walks the seat list, mode 1 asks seat by seat (0x1410EABC0); a Humvee with only its gunner failed mode 0
+    const bool any = game::at<Count>(0x11F9EB0)(seats + 0x40, 1, 1, 0, nullptr) > 0 || game::at<Count>(0x11F9EB0)(seats + 0x40, 1, 1, 1, nullptr) > 0;
+#ifdef VICEREDLINE_DEV
+    if (any) ++seatsCounted[occFar];
+    else if (occDist < 120.f) {  // diagnostic: a near vehicle called empty; what do its 16 seat handles (seats+0x44) hold?
+        static uintptr_t lastV[8] = {};
+        static ULONGLONG lastAt[8] = {};
+        const ULONGLONG now = GetTickCount64();
+        int slot = -1;
+        for (int i = 0; i < 8; ++i) if (lastV[i] == vehicle) slot = i;
+        if (slot < 0) { slot = 0; for (int i = 1; i < 8; ++i) if (lastAt[i] < lastAt[slot]) slot = i; lastV[slot] = vehicle; lastAt[slot] = 0; }
+        if (now - lastAt[slot] > 4000) {
+            lastAt[slot] = now;
+            char b[200]; int n = 0;
+            for (int i = 0; i < 16 && n < 180; ++i) {
+                uint32_t h = 0;
+                __try { h = *reinterpret_cast<const uint32_t*>(seats + 0x44 + i * 4); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                if (h != 0 && h != 0x1FFFF) n += snprintf(b + n, sizeof b - n, " [%d]=%08X", i, h);
+            }
+            b[n] = 0;
+            log("empty at %.0f m: vehicle %llX, seats %llX, seat handles%s", occDist, static_cast<unsigned long long>(vehicle), static_cast<unsigned long long>(seats), n ? b : " none");
+        }
+    }
+#endif
+    return any;
+}
+
+// The entity's health as GET_ENTITY_HEALTH reads it: its handler (0x143C09F50 -> 0x145DAB190) resolves the reference
+// to the same entity pointer the pool holds, then calls 0x1402BA4E0(entity, float* health, float* max). -1: unreadable.
+float healthOf(uintptr_t entity) {
+    using Get = void (*)(uintptr_t, float*, float*);
+    float h = 0.f, m = 0.f;
+    __try { game::at<Get>(0x2BA4E0)(entity, &h, &m); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1.f; }
+    return h;
+}
+const float kMinHealth = 10.f;  // below this a vehicle counts as wrecked (exploded) and is never locked
+
+// The reticle's state: 0 / 1 / 2 locking (white, yellow, red), 3 no lock; -1 unknown.
+int reticleState() {
+    const uintptr_t inf = game::ready() ? game::info() : 0;
+    const uintptr_t obj = inf ? game::read<uintptr_t>(inf + 0x10C8) : 0;
+    return obj && readable(obj + 0x12C0, 4) ? game::read<int>(obj + 0x12C0) : -1;
+}
+
+// The game's own lock sounds. When the reticle's state changes, its state function (0x1407C7F20) calls, with your
+// weapon: 0x14246F1E0 on 1 (locking tone 0xD3D4CC5C), 0x14246F420 on 2 (stops the locking tone 0x7585D45D, plays the
+// locked tone 0x471C330D), 0x142427E50 otherwise (stop). The weapon, when you drive: 0x140B1C590([c+0x1420], [c+0x14C0])
+// with c = 0x144F3A1D0([ped+0x9C]); on foot 0x144F3E6E0(ped). 0x14246F420 plays only if 0x1450E1330([w+0x28], 7) and the
+// entity from [w+0x348]'s vfunc +0x58 is the local player (0x144DA28F0(id)); logged here to see which one stops it.
+void lockedSound(uintptr_t ped) {
+    using Comp = uintptr_t (*)(uint32_t);
+    using Weapon = uintptr_t (*)(uintptr_t, uint32_t);
+    using OnFoot = uintptr_t (*)(uintptr_t);
+    using Flag = bool (*)(uintptr_t, int);
+    using Local = bool (*)(uint32_t);
+    using Play = void (*)(uintptr_t);
+    using Source = uintptr_t (*)(uintptr_t);
+    uintptr_t w = 0, owner = 0, src = 0, ent = 0;
+    int flag = -1, local = -1;
+    __try {
+        const uintptr_t c = game::at<Comp>(0x4F3A1D0)(*reinterpret_cast<const uint32_t*>(ped + 0x9C));
+        if (c) w = game::at<Weapon>(0xB1C590)(*reinterpret_cast<const uintptr_t*>(c + 0x1420), *reinterpret_cast<const uint32_t*>(c + 0x14C0));
+        if (!w) w = game::at<OnFoot>(0x4F3E6E0)(ped);
+        if (w) {
+            owner = *reinterpret_cast<const uintptr_t*>(w + 0x28);
+            flag = owner ? game::at<Flag>(0x50E1330)(owner, 7) : -1;
+            src = *reinterpret_cast<const uintptr_t*>(w + 0x348);
+            if (src) {
+                const Source get = *reinterpret_cast<const Source*>(*reinterpret_cast<const uintptr_t*>(src) + 0x58);
+                ent = get(src);
+            }
+            if (ent) local = game::at<Local>(0x4DA28F0)(*reinterpret_cast<const uint32_t*>(ent + 0x9C));
+            game::at<Play>(0x246F420)(w);
+#ifdef VICEREDLINE_DEV
+            // Whether the weapon's sound set holds the tones at all: 0x14246F320(out, weapon, &hash), out -1 = not there.
+            using Find = void (*)(uint64_t*, uintptr_t, const uint32_t*);
+            for (const uint32_t hash : {0x471C330Du, 0xD3D4CC5Cu}) {
+                uint64_t out = 0;
+                game::at<Find>(0x246F320)(&out, w, &hash);
+                log("locked sound: tone %08X in the weapon's sound set: %016llX%s", hash, static_cast<unsigned long long>(out),
+                    out == ~0ull ? " (not there)" : "");
+            }
+#endif
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { dlog("locked sound: exception (weapon %p)", reinterpret_cast<void*>(w)); return; }
+    dlog("locked sound: weapon %p, owner %p flag7 %d, source %p entity %p local player %d", reinterpret_cast<void*>(w),
+        reinterpret_cast<void*>(owner), flag, reinterpret_cast<void*>(src), reinterpret_cast<void*>(ent), local);
+}
+
+// The camera: the game's own lock setter (0x14351A330) sets bit 1 of +0x106E when you are in a vehicle, and with it
+// set the look-at (0x14073ECE0) does not turn to the lock. Raw writes of the handle left it clear, so the camera
+// turned. The mod sets it while its handle is in, and clears it on release if it set it.
+float targetDist = 0.f;  // for the log (dev build)
+
+#ifdef VICEREDLINE_DEV
+// Diagnostic: who clears our handle. A hardware write watch (DR0) on [obj+0xFC0] in every game thread for 5 s, armed
+// the first time the handle is gone by the next tick; a vectored handler keeps the game-code addresses that wrote it.
+namespace watch {
+uintptr_t addr = 0;
+ULONGLONG armedAt = 0;
+int uses = 0;  // up to 3 watches a session
+uintptr_t rips[16] = {}, callers[16][4] = {};
+volatile LONG counts[16] = {};
+LONG CALLBACK onStep(EXCEPTION_POINTERS* e) {
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(e->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+    e->ContextRecord->Dr6 = 0;
+    const uintptr_t rip = e->ContextRecord->Rip;
+    // The first return address on the stack inside the game image: who called the copy that wrote it.
+    uintptr_t caller[4] = {};
+    const uintptr_t lo = game::base, hi = lo + 0x10000000;
+    const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(e->ContextRecord->Rsp);
+    for (int k = 0, n = 0; k < 256 && n < 4; ++k) if (sp[k] > lo && sp[k] < hi) caller[n++] = sp[k];
+    for (int i = 0; i < 16; ++i) {
+        if (rips[i] == rip) { InterlockedIncrement(&counts[i]); if (!callers[i][0]) memcpy(callers[i], caller, sizeof caller); break; }
+        if (!rips[i] && InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(&rips[i]), LONG64(rip), 0) == 0) {
+            memcpy(callers[i], caller, sizeof caller);
+            InterlockedIncrement(&counts[i]);
+            break;
+        }
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+void setAll(uintptr_t a) {
+    const DWORD me = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 t{sizeof(t)};
+    int n = 0;
+    for (BOOL ok = Thread32First(snap, &t); ok; ok = Thread32Next(snap, &t)) {
+        if (t.th32OwnerProcessID != pid || t.th32ThreadID == me) continue;
+        HANDLE h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, t.th32ThreadID);
+        if (!h) continue;
+        if (SuspendThread(h) != DWORD(-1)) {
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(h, &c)) {
+                c.Dr0 = a;
+                c.Dr7 = a ? (c.Dr7 & ~0xF0003ull) | 1ull | (1ull << 16) | (3ull << 18) : (c.Dr7 & ~0xF0003ull);  // DR0: write, 4 bytes
+                if (SetThreadContext(h, &c)) ++n;
+            }
+            ResumeThread(h);
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(snap);
+    log("watch: %s on %p in %d threads", a ? "armed" : "disarmed", reinterpret_cast<void*>(a ? a : addr), n);
+}
+// From a helper thread, so the calling thread (the script fiber may run on the game's own thread) is watched too.
+void setAllFromHelper(uintptr_t a) {
+    HANDLE t = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD { setAll(reinterpret_cast<uintptr_t>(p)); return 0; },
+                            reinterpret_cast<LPVOID>(a), 0, nullptr);
+    if (t) { WaitForSingleObject(t, 2000); CloseHandle(t); }
+}
+void arm(uintptr_t a) {
+    if (addr || uses >= 3) return;
+    ++uses;
+    for (int i = 0; i < 16; ++i) { rips[i] = 0; counts[i] = 0; memset(callers[i], 0, sizeof callers[i]); }
+    AddVectoredExceptionHandler(1, onStep);
+    addr = a;
+    armedAt = GetTickCount64();
+    setAllFromHelper(a);
+}
+void tick(ULONGLONG now) {
+    if (!addr || now - armedAt < 5000) return;
+    setAllFromHelper(0);
+    const uintptr_t base = game::base;
+    for (int i = 0; i < 16 && rips[i]; ++i) {
+        HMODULE m = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(rips[i]), &m))
+            GetModuleFileNameA(m, name, MAX_PATH);
+        const char* shortName = strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name;
+        auto va = [&](uintptr_t a) { return static_cast<unsigned long long>(a ? a - base + 0x140000000ull : 0); };
+        log("watch: [obj+0xFC0] written %ld times, instruction before %p in %s+%llX, game stack %llX < %llX < %llX < %llX",
+            counts[i], reinterpret_cast<void*>(rips[i]), shortName,
+            static_cast<unsigned long long>(rips[i] - reinterpret_cast<uintptr_t>(m)), va(callers[i][0]), va(callers[i][1]),
+            va(callers[i][2]), va(callers[i][3]));
+    }
+    addr = 0;
+    RemoveVectoredExceptionHandler(onStep);
+}
+}  // namespace watch
+#endif
+
+void reticleLock(uintptr_t want) {
+    static uint32_t mine = 0;
+    static bool setLook = false;
+#ifdef VICEREDLINE_DEV
+    static int notes = 0;
+    static ULONGLONG said = 0;
+#endif
+    const uintptr_t inf = game::info();
+    const uintptr_t obj = inf ? game::read<uintptr_t>(inf + 0x10C8) : 0;
+    if (!obj || !readable(obj + 0xFC0, 0x300)) return;
+    volatile uint32_t* slot = reinterpret_cast<volatile uint32_t*>(obj + 0xFC0);
+    volatile uint8_t* kind = reinterpret_cast<volatile uint8_t*>(obj + 0x1010);
+    volatile uint8_t* look = reinterpret_cast<volatile uint8_t*>(obj + 0x106E);
+    if (!want) {
+        if (mine && *slot == mine) {
+            *slot = 0x1FFFF;
+            *kind = 0;
+            if (setLook) *look = uint8_t(*look & ~2);
+        }
+        mine = 0;
+        game::holdKeep(false);
+        setLook = false;
+        return;
+    }
+    const uint32_t h = handleOf(want);
+#ifdef VICEREDLINE_DEV
+    if (h != mine) notes = 0;
+#endif
+#ifdef VICEREDLINE_DEV
+    if (mine == h && *slot != h) watch::arm(reinterpret_cast<uintptr_t>(slot));
+    if (mine == h && *slot != h && notes < 5) { ++notes; log("reticle: our handle gone by the next tick (now %08X kind %d, target at %.0f m)", *slot, *kind, targetDist); }
+#endif
+    *slot = h;
+    *kind = 1;
+    if (!(*look & 2)) { *look = uint8_t(*look | 2); setLook = true; }
+    mine = h;
+    game::holdKeep(true);
+#ifdef VICEREDLINE_DEV
+    const ULONGLONG now = GetTickCount64();
+    if (now - said >= 500) {
+        said = now;
+        const uintptr_t timer = game::read<uintptr_t>(inf + 0x10B8);
+        // The HUD object the game colours (0x1407C7F20 ends: rdi = 0x144DD7510(ped id), sf = 0x14518CF10([rdi+0x9C]), its +0xD8 is 0 / 1 / 2
+        // white / yellow / red). Read the same way here, to see whether it exists for this vehicle.
+        uintptr_t hudObj = 0, hudSf = 0;
+        uint32_t hudRef = 0;
+        int hudColour = -1;
+        __try {
+            const uintptr_t self = game::read<uintptr_t>(obj + 8);
+            hudObj = game::at<uintptr_t (*)(uint32_t)>(0x4DD7510)(game::read<uint32_t>(self + 0x9C));
+            hudRef = hudObj ? game::read<uint32_t>(hudObj + 0x9C) : 0;
+            hudSf = hudObj ? game::at<uintptr_t (*)(uint32_t)>(0x518CF10)(hudRef) : 0;
+            hudColour = hudSf ? game::read<int>(hudSf + 0xD8) : -1;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        log("reticle hud: object %llX, ref %08X, sf object %llX, its colour %d", static_cast<unsigned long long>(hudObj), hudRef,
+            static_cast<unsigned long long>(hudSf), hudColour);
+        const uintptr_t modeInfo = game::read<uintptr_t>(inf + 0x10D0);  // [info+0x10D0]: +0x18 is the targeting mode the game's lock code switches on
+        log("reticle: handle %08X at %.0f m, state %d, locked for %.2f s, +106E %02X (ours %d), +1709 %02X, +16B0 %02X, "
+            "+1700 %08X, targeting mode info flags %X / +14 %d / +18 %d", h, targetDist, game::read<int>(obj + 0x12C0), timer ? game::read<float>(timer + 0xE1C) : -1.f,
+            *look, setLook, game::read<uint8_t>(obj + 0x1709), game::read<uint8_t>(obj + 0x16B0),
+            game::read<uint32_t>(obj + 0x1700), modeInfo ? game::read<uint32_t>(modeInfo + 0x10) : 0u,
+            modeInfo ? game::read<int>(modeInfo + 0x14) : -1, modeInfo ? game::read<int>(modeInfo + 0x18) : -1);
+    }
+#endif
+}
+
+// The vehicle (pointer) the reticle locks, 0: none.
+void handTargetToGame(uintptr_t want) {
+    if (!game::ready()) return;
+    // ponytail: 0x142C2FA90's patch (holdCamera) went on in 0.9.0 and the camera still turned, so it stays off.
+    reticleLock(want);
+}
+
+
+// The vehicle the game itself picks as the one nearest your aim (its soft-lock candidate, the small white mark on it), as a
+// pool pointer; 0 when none. In a turret vehicle that is where you are really aiming, whatever the middle of the screen is.
+uintptr_t gameCandidate() {
+    alignas(16) uint64_t out[4] = {};
+    if (!PLAYER::_GET_PLAYER_FREE_AIM_CLOSEST_ENTITY(PLAYER::GET_PLAYER_INDEX(), reinterpret_cast<Any>(out))) return 0;
+    Entity e{};
+    e.a = out[0]; e.b = out[1];
+    return ENTITY::DOES_ENTITY_EXIST(e) && ENTITY::IS_ENTITY_A_VEHICLE(e) ? game::pointerOf(e) : 0;
+}
+const float kCandidateBonus = 0.35f;  // score multiplier for the game's own candidate (beats the lock's 0.5 stickiness)
+const float kCandidateEnter = 0.80f;  // and it may be picked this far from the middle of the screen
+
+#ifdef VICEREDLINE_DEV
+// What the game itself holds as your lock and as your aim target (static analysis: its own vehicle lock). Logged on
+// change only, to see whether it works from a vehicle before the mod relies on it.
+void logGameTarget(const char* name, bool aim, Entity& last, const Vector3& me) {
+    alignas(16) uint64_t out[4] = {};
+    const int player = PLAYER::GET_PLAYER_INDEX();
+    const BOOL got = aim ? PLAYER::GET_ENTITY_PLAYER_IS_FREE_AIMING_AT(player, reinterpret_cast<Any>(out))
+                         : PLAYER::_GET_PLAYER_FREE_AIM_CLOSEST_ENTITY(player, reinterpret_cast<Any>(out));
+    Entity e{};
+    if (got) { e.a = out[0]; e.b = out[1]; }
+    if (e.a == last.a && e.b == last.b) return;
+    last = e;
+    if (!ENTITY::DOES_ENTITY_EXIST(e)) { log("game %s: none", name); return; }
+    log("game %s: model %016llX vehicle %d at %.0f m", name, static_cast<unsigned long long>(modelOf(e)),
+        ENTITY::IS_ENTITY_A_VEHICLE(e), dist(ENTITY::GET_ENTITY_COORDS(e, TRUE), me));
+}
+
+#endif
+
+// Line of sight from the camera to each candidate, by async probes (START_SHAPE_TEST_LOS_PROBE, read on later
+// frames): visible when nothing is hit, the hit is within 1 m of the point aimed at (1 m above its origin) or the hit is a vehicle or ped. Results kept 400 ms.
+struct Sight { uintptr_t ptr; bool visible; ULONGLONG at; };
+struct Probe { int handle; uintptr_t ptr; Vector3 to; ULONGLONG since; };
+int syncAsked = 0, syncAnswered = 0, probeStarted = 0, probeSeen = 0, probeHidden = 0, probeZero = 0, probeTimedOut = 0;  // for the status line
+std::vector<Sight> sights;
+std::vector<Probe> probes;
+const ULONGLONG kSightFor = 400;
+// 1 visible, 0 hidden, -1 not known (no fresh result).
+int sightOf(uintptr_t ptr, ULONGLONG now) {
+    for (const Sight& s : sights) if (s.ptr == ptr && now - s.at <= kSightFor) return s.visible ? 1 : 0;
+    return -1;
+}
+bool probing(uintptr_t ptr) {
+    for (const Probe& p : probes) if (p.ptr == ptr) return true;
+    return false;
+}
+void startProbe(uintptr_t ptr, Vector3 to, const Vehicle& mine) {
+    if (probing(ptr) || probes.size() >= 6) return;
+    to.z += 1.f;  // the body, not its origin by the ground: rays at the origin stopped on the road in front (0.11.11)
+    const int h = SHAPETEST::START_SHAPE_TEST_LOS_PROBE(CAM::GET_GAMEPLAY_CAM_COORD(), to, 511, mine, 7);  // 511: map, vehicles, peds, objects, foliage
+    if (h) { probes.push_back({h, ptr, to, GetTickCount64()}); ++probeStarted; }
+}
+// Visible when nothing is hit, the hit is within 1 m of the point aimed at, what was hit is the vehicle itself, a ped, or
+// another vehicle touching it (within kBeside of the point: two side by side flickered). A vehicle further in front of
+// it hides it, as it would stop the missile; buildings, the ground and props hide it too.
+const float kBeside = 6.f;  // m
+bool clearOf(const uint64_t* hit, const uint64_t* end, const uint64_t* ent, const Vector3& to, uintptr_t ptr) {
+    if (!(hit[0] & 0xFF)) return true;
+    const float* e = reinterpret_cast<const float*>(end);
+    const float gap = dist(Vector3{e[0], e[1], e[2]}, to);
+    if (gap < 1.f) return true;
+    Entity h;
+    h.a = ent[0]; h.b = ent[1];
+    if (!ENTITY::DOES_ENTITY_EXIST(h)) return false;
+    if (ENTITY::IS_ENTITY_A_PED(h)) return true;
+    if (!ENTITY::IS_ENTITY_A_VEHICLE(h)) return false;
+    return game::pointerOf(h) == ptr || gap < kBeside;
+}
+void pollProbes(ULONGLONG now) {
+    for (size_t i = 0; i < probes.size();) {
+        alignas(16) uint64_t hit[2] = {}, end[2] = {}, normal[2] = {}, ent[2] = {};
+        const uint32_t st = vh::invoke<uint32_t>(0xAEF704E212175383ull, probes[i].handle, hit, end, normal, ent, FALSE);
+        const bool timedOut = now - probes[i].since > 500;
+        if (st != 2 && !timedOut) { if (st == 0) ++probeZero; ++i; continue; }  // still running (1, or 0 on some frames)
+        bool visible = false;
+        if (st == 2) {
+            visible = clearOf(hit, end, ent, probes[i].to, probes[i].ptr);
+            ++(visible ? probeSeen : probeHidden);
+        } else {  // no answer: no result either, so it's probed again (seen-by-default locked through walls)
+            ++probeTimedOut;
+            probes.erase(probes.begin() + i);
+            continue;
+        }
+        bool found = false;
+        for (Sight& s : sights) if (s.ptr == probes[i].ptr) { s.visible = visible; s.at = now; found = true; }
+        if (!found) sights.push_back({probes[i].ptr, visible, now});
+        probes.erase(probes.begin() + i);
+    }
+    sights.erase(std::remove_if(sights.begin(), sights.end(), [&](const Sight& s) { return now - s.at > 2000; }), sights.end());
+}
+
+// Sight right now, by the game's synchronous probe (the answer is there the same frame): 1 clear, 0 hidden, -1 no answer
+// (then the async probes above answer a few frames later). Two rays, 0.5 m and 1.3 m above the vehicle's origin; seen if
+// either gets there (a lamp post in front of one doesn't hide the vehicle).
+int sightNow(uintptr_t ptr, const Vector3& at, const Vehicle& mine, ULONGLONG now) {
+    const Vector3 from = CAM::GET_GAMEPLAY_CAM_COORD();
+    bool answered = false;
+    for (const float up : {0.5f, 1.3f}) {
+        const Vector3 to = {at.x, at.y, at.z + up};
+        ++syncAsked;
+        const int h = SHAPETEST::START_EXPENSIVE_SYNCHRONOUS_SHAPE_TEST_LOS_PROBE(from, to, 511, mine, 7);
+        if (!h) continue;
+        alignas(16) uint64_t hit[2] = {}, end[2] = {}, normal[2] = {}, ent[2] = {};
+        if (vh::invoke<uint32_t>(0xAEF704E212175383ull, h, hit, end, normal, ent, FALSE) != 2) continue;  // GET_SHAPE_TEST_RESULT
+        ++syncAnswered;
+        answered = true;
+        if (clearOf(hit, end, ent, to, ptr)) return 1;
+    }
+    if (answered) return 0;
+    const int c = sightOf(ptr, now);
+    if (c < 0 && !probing(ptr)) startProbe(ptr, at, mine);
+    return c;
+}
+
+struct Cand { uintptr_t ptr; Vector3 pos; bool moving; Entity e; float score, d; };
+
+#ifdef VICEREDLINE_DEV
+// Numpad "/": what the vehicle you're in is built from, to compare one with turrets and one without: its model, the
+// mod items on it (native 0xA94B764BC661FD57) and the presets it can take (0xC16C62D9131B10A7), as Diezel reads them.
+std::string hashList(uint64_t native, const Vehicle& v) {
+    alignas(16) uint64_t buf[8] = {};
+    vh::invoke<void>(native, v, reinterpret_cast<Any>(buf));
+    std::string out;
+    const uint64_t arr = buf[0];
+    if (!arr || !readable(uintptr_t(arr), 0x28)) return " (none)";
+    const uint64_t n = reinterpret_cast<const uint64_t*>(arr)[2];
+    if (!n || n > 1024 || !readable(uintptr_t(arr + 0x28), size_t(n) * 4)) return " (none)";
+    char b[16];
+    for (uint64_t i = 0; i < n; ++i) { snprintf(b, sizeof b, " %08X", reinterpret_cast<const uint32_t*>(arr + 0x28)[i]); out += b; }
+    return out;
+}
+void dumpVehicle(const char* why) {
+    const Ped me = PLAYER::PLAYER_PED_ID();
+    const Vehicle v = PED::GET_VEHICLE_PED_IS_USING(me, FALSE);
+    if (!ENTITY::DOES_ENTITY_EXIST(v)) { log("vehicle dump (%s): not in a vehicle", why); return; }
+    log("vehicle dump (%s): model %016llX, weapon %08X", why, static_cast<unsigned long long>(modelOf(v)), vehicleWeapon(me));
+    log("vehicle dump (%s): items on:%s", why, hashList(0xA94B764BC661FD57ull, v).c_str());
+    log("vehicle dump (%s): presets possible:%s", why, hashList(0xC16C62D9131B10A7ull, v).c_str());
+    std::string extras;  // IS_VEHICLE_EXTRA_TURNED_ON 0..63: turrets may be extras, not items
+    for (int i = 0; i < 64; ++i)
+        if (vh::invoke<BOOL>(0xDAE82BAE3137EEBDull, v, i)) extras += " " + std::to_string(i);
+    log("vehicle dump (%s): extras on:%s", why, extras.empty() ? " none" : extras.c_str());
+}
+
+// Test helpers: numpad "-" puts you in a new Lazer (key 0x6C0088BE0B1440A1, as Diezel logs it) 400 m above where you
+// are, already flying; numpad "*" in a Police APC (0x3E44C05A19E2EBBD) 8 m ahead with its turret kit (preset 0xC1445B20,
+// applied as Diezel does: native 0x6641A3E95C5A9BCF a few frames after the spawn). Your old vehicle stays where it was.
+void spawnForTest(const char* name, uint64_t key, float up, float ahead, float speed, uint32_t preset) {
+    const Ped me = PLAYER::PLAYER_PED_ID();
+    if (!ENTITY::DOES_ENTITY_EXIST(me)) return;
+    vh::invoke<void>(0x9DB903CF05D701C5ull, key, FALSE);  // REQUEST_MODEL with the 64-bit key
+    for (int waited = 0; waited < 5000 && !vh::invoke<BOOL>(0x622A2E49ED7C4747ull, key); waited += 50) {
+        WAIT(50);
+        vh::invoke<void>(0x9DB903CF05D701C5ull, key, FALSE);
+    }
+    const Vector3 at = ENTITY::GET_ENTITY_COORDS(me, TRUE);
+    const float heading = ENTITY::GET_ENTITY_HEADING(me), h = heading * 0.0174533f;
+    const Vector3 pos{at.x - std::sin(h) * ahead, at.y + std::cos(h) * ahead, at.z + up};
+    Vehicle v{};
+    const BOOL ok = spawnVehicle(key, pos, heading, &v);
+    vh::invoke<void>(0xD742B065B5269106ull, key);  // SET_MODEL_AS_NO_LONGER_NEEDED
+    if (!ok || !ENTITY::DOES_ENTITY_EXIST(v)) {
+        log("%s: spawn failed", name);
+        char msg[64];
+        snprintf(msg, sizeof msg, "ViceRedline: %s spawn failed", name);
+        showNotification(msg);
+        return;
+    }
+    if (preset) {
+        for (int i = 0; i < 3; ++i) WAIT(0);  // its parts are set up in its first frames
+        vh::invoke<void>(0x6641A3E95C5A9BCFull, v, uint64_t(preset));
+    }
+    PED::SET_PED_INTO_VEHICLE(me, v, -1);
+    for (int i = 0; i < 20 && PED::GET_VEHICLE_PED_IS_USING(me, FALSE) != v; ++i) WAIT(0);
+    VEHICLE::SET_VEHICLE_ENGINE_ON(v, TRUE, TRUE, FALSE);
+    if (speed > 0.f) VEHICLE::SET_VEHICLE_FORWARD_SPEED(v, speed, FALSE);
+    log("%s: spawned at (%.0f, %.0f, %.0f)%s", name, pos.x, pos.y, pos.z, preset ? " with its preset" : "");
+    WAIT(500);
+    dumpVehicle(name);
+}
+
+// Hot reload: when a plugin in this folder changes (name, size or write time), ViceHook reloads every plugin, as Insert
+// does. Waits until the change has sat still for 1 s so a copy in progress isn't loaded half done.
+// ponytail: polls the folder every 0.5 s, FindFirstChangeNotification if that ever shows in the frame time.
+HMODULE g_self = nullptr;
+ULONGLONG asiStamp() {
+    wchar_t dir[MAX_PATH];
+    if (!GetModuleFileNameW(g_self, dir, MAX_PATH)) return 0;
+    wchar_t* slash = wcsrchr(dir, L'\\');
+    if (!slash) return 0;
+    wcscpy_s(slash + 1, dir + MAX_PATH - slash - 1, L"*.asi");
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(dir, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    ULONGLONG sum = 14695981039346656037ull;  // FNV-1a over name, size and write time
+    do {
+        for (const wchar_t* c = fd.cFileName; *c; ++c) sum = (sum ^ *c) * 1099511628211ull;
+        const DWORD v[3] = {fd.nFileSizeLow, fd.ftLastWriteTime.dwLowDateTime, fd.ftLastWriteTime.dwHighDateTime};
+        for (DWORD x : v) sum = (sum ^ x) * 1099511628211ull;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return sum;
+}
+
+void hotReloadTick() {
+    static ULONGLONG base = 0, seen = 0, changedAt = 0, nextPoll = 0;
+    static auto reload = reinterpret_cast<void (*)()>(
+        GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "pluginsReload"));  // ViceHook 0.9.0+
+    if (!reload) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now < nextPoll) return;
+    nextPoll = now + 500;
+    const ULONGLONG cur = asiStamp();
+    if (!base) { base = seen = cur; return; }
+    if (cur != seen) { seen = cur; changedAt = now; return; }
+    if (cur != base && now - changedAt >= 1000) {
+        base = cur;
+        log("hot reload: a plugin in the mods folder changed, reloading plugins");
+        SetEnvironmentVariableW(L"VICEREDLINE_RELOADED", L"1");  // survives the reload; the next load says so on screen
+        reload();
+    }
+}
+
+#endif
+
+void scriptMain() {
+#ifdef VICEREDLINE_DEV
+    log("ready " VERSION " (dev build, diagnostics on)");
+    wchar_t flag[4];
+    if (GetEnvironmentVariableW(L"VICEREDLINE_RELOADED", flag, 4)) {
+        SetEnvironmentVariableW(L"VICEREDLINE_RELOADED", nullptr);
+        showNotification("ViceRedline: plugins reloaded");
+    }
+#else
+    log("ready " VERSION);
+#endif
+    if (getGameVersion() == 1794606036u) support::join("ViceRedline", VERSION);
+    std::vector<Entity> around;
+    Entity target{};  // the old scan's pick
+#ifdef VICEREDLINE_DEV
+    Entity gameLock{}, gameAim{};
+#endif
+    uintptr_t picked = 0;                    // the vehicle locked, as a pointer (0: none)
+    uintptr_t lastAimed = 0;
+    float pickedAt = 0.f;
+    int walked = 0;
+    float worstScan = 0.f, worstCheck = 0.f;
+    int emptySkipped = 0, wrecksSkipped = 0;
+    std::vector<Vector3> lastPos;  // each pool slot's position at the last scan, for "moving"
+    ULONGLONG lastScan = 0;
+    // A lock is let go at once when its vehicle leaves the view (past kLeave, behind you), is destroyed or goes out of
+    // sight. A rival takes a still-good lock over only after beating it for kSwitchAfter (two close vehicles flickered).
+    const ULONGLONG kSwitchAfter = 300;
+    uintptr_t rival = 0;
+    ULONGLONG rivalSince = 0;
+    int hiddenSkipped = 0, switches = 0;
+    float nearOut = 0.f;          // nearest vehicle in view turned down since the last status line, and why
+    const char* nearWhy = "none";
+    std::vector<Cand> cands;
+    bool fireWas = false;
+    ULONGLONG scanned = 0, said = 0;
+    for (;;) {
+        WAIT(0);
+        support::tick();
+#ifdef VICEREDLINE_DEV
+        hotReloadTick();
+        static bool lazerKey = false, apcKey = false, dumpKey = false;
+        const bool dumpDown = (GetAsyncKeyState(VK_DIVIDE) & 0x8000) != 0;
+        if (dumpDown && !dumpKey) dumpVehicle("numpad /");
+        dumpKey = dumpDown;
+        const bool lazerDown = (GetAsyncKeyState(VK_SUBTRACT) & 0x8000) != 0, apcDown = (GetAsyncKeyState(VK_MULTIPLY) & 0x8000) != 0;
+        if (lazerDown && !lazerKey) spawnForTest("lazer", 0x6C0088BE0B1440A1ull, 400.f, 0.f, 80.f, 0);
+        if (apcDown && !apcKey) spawnForTest("apc", 0x3E44C05A19E2EBBDull, 0.5f, 8.f, 0.f, 0xC1445B20u);
+        lazerKey = lazerDown;
+        apcKey = apcDown;
+#endif
+        const ULONGLONG now = GetTickCount64();
+        const Ped me = PLAYER::PLAYER_PED_ID();
+        if (!ENTITY::DOES_ENTITY_EXIST(me) || !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) { picked = 0; handTargetToGame(0); continue; }
+        const Vehicle car = PED::GET_VEHICLE_PED_IS_USING(me, FALSE);
+        if (!ENTITY::DOES_ENTITY_EXIST(car) || !game::ready()) continue;
+        const uint32_t weapon = vehicleWeapon(me);
+        const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
+        float fov = CAM::GET_GAMEPLAY_CAM_FOV();
+        if (!(fov > 10.f && fov < 120.f)) fov = 50.f;
+        const float tanHalf = std::tan(fov * 0.5f * 0.0174533f);
+        const uint64_t carModel = modelOf(car);
+        const bool inApc = carModel == kApcModel || carModel == kRidgwayModel;  // short-range turret vehicles
+#ifdef VICEREDLINE_DEV
+        if (now - said >= 3000) {
+            said = now;
+            log("vehicle %016llX weapon %08X in the air %d, pool %d, vehicles walked %d, locked %d at %.0f m, wanted %d, "
+                "worst scan %.1f ms, worst pool check %.1f ms, empty skipped %d, wrecks skipped %d, hidden skipped %d, switches %d, probes %d (seen %d, hidden %d, timed out %d, 0-status frames %d)",
+                static_cast<unsigned long long>(modelOf(car)), weapon, ENTITY::IS_ENTITY_IN_AIR(car) != FALSE, game::poolOk,
+                walked, picked != 0, pickedAt, PLAYER::GET_PLAYER_WANTED_LEVEL(me), worstScan, worstCheck, emptySkipped, wrecksSkipped, hiddenSkipped, switches, probeStarted,
+                probeSeen, probeHidden, probeTimedOut, probeZero);  // wanted: takes the ped
+            for (int i = 0; i < game::drvCount; ++i) {
+                game::DrvStat& t = game::drvStat[i];
+                log("driver place %d: moving hit %d miss %d | parked: both yes %d, field only %d, game only %d, both no %d | game says empty, far: field yes %d no %d",
+                    i, t.movedHit, t.movedMiss, t.yy, t.yn, t.ny, t.nn, t.farYes, t.farNo);
+            }
+            log("seat object (parked vehicles tested): near none %d some %d counted %d | distant none %d some %d counted %d", seatsNone[0], seatsSome[0], seatsCounted[0], seatsNone[1], seatsSome[1], seatsCounted[1]);
+            log("nearest in view turned down: %.0f m, %s; sync rays %d (answered %d)", nearOut, nearWhy, syncAsked, syncAnswered);
+            syncAsked = syncAnswered = 0;
+            nearOut = 0.f; nearWhy = "none";
+            worstScan = worstCheck = 0.f;
+            emptySkipped = wrecksSkipped = hiddenSkipped = switches = 0;
+            probeStarted = probeSeen = probeHidden = probeTimedOut = probeZero = 0;
+        }
+        logGameTarget("lock", false, gameLock, at);
+        logGameTarget("aim", true, gameAim, at);
+#endif
+        pollProbes(now);
+#ifdef VICEREDLINE_DEV
+        watch::tick(now);
+#endif
+        if (now - scanned >= kScanEvery) {
+            scanned = now;
+            LARGE_INTEGER t0, t1, hz;
+            QueryPerformanceCounter(&t0);
+            const uintptr_t own = game::pointerOf(car);
+            if (!game::poolOk) {
+                std::vector<game::Known> others;  // to check the pool's position against
+                for (const Entity& e : managedList([&](Any b) { PED::GET_PED_NEARBY_VEHICLES(me, b); }))
+                    if (others.size() < 3 && !(e.a == car.a && e.b == car.b))
+                        others.push_back({game::pointerOf(e), ENTITY::GET_ENTITY_COORDS(e, TRUE)});
+                game::checkPool(own, at, others);
+            }
+#ifdef VICEREDLINE_DEV
+            game::calibDriver(own, game::pointerOf(me));
+            game::calibDriver(own, handleOf(game::pointerOf(me)));
+#endif
+            QueryPerformanceCounter(&t1);
+            QueryPerformanceFrequency(&hz);
+            const float checkMs = float(t1.QuadPart - t0.QuadPart) * 1000.f / float(hz.QuadPart);
+            if (checkMs > worstCheck) worstCheck = checkMs;
+            QueryPerformanceCounter(&t0);
+            const uintptr_t was = picked;
+            const Entity wasTarget = target;
+            picked = 0;
+            walked = 0;
+            // Only vehicles someone is in: moving faster than 1.5 m/s since the last scan, or the game's seat count.
+            const float dt = lastScan ? float(now - lastScan) / 1000.f : 0.f;
+            lastScan = now;
+            cands.clear();
+            // The ones in view, each scored by how near the crosshair it is (in vehicle sizes); the best are checked below.
+            const uintptr_t aimed = inApc ? gameCandidate() : 0;
+            if (aimed != lastAimed) {
+                lastAimed = aimed;
+                Vector3 p{};
+                Spot sp{};
+                if (aimed && game::posOf(aimed, p) && spotOf(p, at, sp)) dlog("game candidate: %.0f m, %.2f of the screen from the middle (cheb), picked %d", dist(p, at), sp.cheb, picked == aimed);
+                else if (aimed) dlog("game candidate: off screen or unreadable");
+            }
+            const auto consider = [&](uintptr_t ptr, const Vector3& pos, bool moving, const Entity& e, float closing) {
+                Spot sp;
+                const float d = dist(pos, at);
+                const float leave = inApc && d < kHoldNear ? kLeaveNear : kLeave;
+                if (!spotOf(pos, at, sp) || sp.cheb > (ptr == aimed ? kCandidateEnter : ptr == was ? leave : kEnter)) return;
+                if (inApc && d > (ptr == was ? kApcLeave : kApcRange)) return;  // in the APC: only near ones
+                const float size = (std::max)(kBodyRadius / ((std::max)(d, 1.f) * tanHalf), kMinSize);
+                float score = sp.off / size + kNearWeight * d / kRange;
+                if (inApc && closing > 0.f) score *= 1.f - kApproachBonus * (std::min)(closing / kApproachFull, 1.f);  // a threat
+                if (ptr == aimed) score *= kCandidateBonus;  // the game's own candidate: where you aim
+                if (ptr == was) score *= 0.5f;  // the current lock is sticky
+                cands.push_back({ptr, pos, moving, e, score, d});
+            };
+            if (game::poolOk) {  // every vehicle the game has, at any distance
+                const game::Pool& v = game::vehicles;
+                if (lastPos.size() != v.cap) lastPos.assign(v.cap, Vector3{});
+                for (uint32_t i = 0; i < v.cap; ++i) {
+                    if ((*reinterpret_cast<const uint32_t*>(v.flags + i * 4ull) & v.mask) != v.mask) continue;
+                    const uintptr_t ptr = v.store + uint64_t(i) * v.size;
+                    if (ptr == own) continue;
+                    ++walked;
+                    Vector3 pos;
+                    if (!game::posOf(ptr, pos)) continue;
+                    const Vector3 prev = lastPos[i];
+                    lastPos[i] = pos;
+                    const bool known = dt > 0.f && dt < 1.f && (prev.x != 0.f || prev.y != 0.f);
+                    float closing = 0.f;  // m/s towards you
+                    if (known) {
+                        const float away = dist(pos, at);
+                        if (away > 1.f) closing = ((pos.x - prev.x) * (at.x - pos.x) + (pos.y - prev.y) * (at.y - pos.y) + (pos.z - prev.z) * (at.z - pos.z)) / (dt * away);
+                    }
+                    consider(ptr, pos, known && dist(pos, prev) > 1.5f * dt, Entity{}, closing);
+                }
+            } else {  // the old scan: lists of the people around and line probes
+                around = vehiclesAround(me, car);
+                for (const Entity& e : vehiclesAhead(car)) if (!has(around, e)) around.push_back(e);
+                if (was && ENTITY::DOES_ENTITY_EXIST(target) && !has(around, target)) around.push_back(target);
+                walked = int(around.size());
+                for (const Entity& e : around)
+                    consider(game::pointerOf(e), ENTITY::GET_ENTITY_COORDS(e, TRUE), ENTITY::GET_ENTITY_SPEED(e) > 1.5f, e, 0.f);
+            }
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.score < b.score; });
+            // The best first: occupied, alive and in sight. Up to eight are tested for sight (two rays each), and the
+            // current lock is tested even when it ranks behind, to know whether it may stay.
+            bool wasGood = false, wasSeen = true;  // wasSeen: nothing left to learn about the current lock
+            for (const Cand& c : cands) if (was && c.ptr == was) wasSeen = false;
+            const char* wasWhy = "left the view";
+            int tested = 0;
+            for (const Cand& c : cands) {
+                if (picked && (!was || wasSeen)) break;
+                if (tested >= 8) break;
+                const bool mine = c.ptr == was;
+                const auto out = [&](const char* why) {
+                    if (!nearOut || c.d < nearOut) { nearOut = c.d; nearWhy = why; }
+                    if (mine) { wasWhy = why; wasSeen = true; }
+                };
+#ifdef VICEREDLINE_DEV
+                occFar = c.d > 150.f;
+                occDist = c.d;
+#endif
+                const bool seatCount = c.moving || occupied(c.ptr);
+#ifdef VICEREDLINE_DEV
+                game::sampleDriver(c.ptr, c.moving, seatCount, c.d > 150.f);
+#endif
+                if (!seatCount) { ++emptySkipped; out("empty"); continue; }
+                if (healthOf(c.ptr) < kMinHealth) { ++wrecksSkipped; out("wreck"); continue; }
+                ++tested;
+                if (sightNow(c.ptr, c.pos, car, now) != 1) { ++hiddenSkipped; out("hidden"); continue; }
+                if (mine) { wasGood = true; wasSeen = true; }
+                if (!picked) { picked = c.ptr; target = c.e; }
+            }
+            // A rival nearer where you look takes a still-good lock over only after kSwitchAfter; a lock that went bad
+            // (out of the view, hidden, empty, wrecked) is let go at once.
+            if (was && picked != was && wasGood && picked) {
+                if (rival != picked) { rival = picked; rivalSince = now; }
+                if (now - rivalSince < kSwitchAfter) { picked = was; target = wasTarget; }
+            }
+            if (picked == was) { if (wasGood) rival = 0; } else {
+                rival = 0;
+                if (was) {
+                    ++switches;
+                    Vector3 p{};
+                    if (picked) game::posOf(picked, p);
+                    if (picked) dlog("switch: to a vehicle at %.0f m, the old lock %s", dist(p, at), wasGood ? "beaten" : wasWhy);
+                    else dlog("drop: the lock %s", wasWhy);
+                }
+            }
+            QueryPerformanceCounter(&t1);
+            QueryPerformanceFrequency(&hz);
+            const float ms = float(t1.QuadPart - t0.QuadPart) * 1000.f / float(hz.QuadPart);
+            if (ms > worstScan) worstScan = ms;
+        }
+        if (picked) {  // between scans: still in the view and alive, or let go at once
+            Vector3 pos{};
+            const bool here = game::poolOk ? game::alive(picked) && game::posOf(picked, pos)
+                                           : ENTITY::DOES_ENTITY_EXIST(target) && (pos = ENTITY::GET_ENTITY_COORDS(target, TRUE), true);
+            Spot sp{};
+            if (!here || healthOf(picked) < kMinHealth) { dlog("drop: lock wrecked or gone"); picked = 0; }
+            else if (!spotOf(pos, at, sp) || sp.cheb > kLeave) { dlog("drop: lock left the view"); picked = 0; }
+            else if (inApc && dist(pos, at) > kApcLeave) { dlog("drop: too far for this vehicle"); picked = 0; }
+            else targetDist = pickedAt = dist(pos, at);
+        }
+        handTargetToGame(picked);
+        {  // red (locked): the game's locked tone, once per lock
+            static int lastState = 3;
+            const int st = picked ? reticleState() : 3;
+            if (st == 2 && lastState != 2) lockedSound(game::pointerOf(me));
+            lastState = st;
+        }
+
+        const bool shooting = PED::IS_PED_SHOOTING(me) != FALSE;
+        if (shooting && !fireWas) dlog("fire: weapon %08X, mod target %d at %.0f m, health %.0f, reticle state %d", weapon,
+                                      picked != 0, pickedAt, picked ? healthOf(picked) : 0.f, reticleState());
+        fireWas = shooting;
+    }
+}
+
+}  // namespace
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(module);
+#ifdef VICEREDLINE_DEV
+        g_self = module;
+#endif
+        scriptRegister(module, scriptMain);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        scriptUnregister(module);
+    }
+    return TRUE;
+}

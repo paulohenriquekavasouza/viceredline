@@ -1,0 +1,15 @@
+# build output
+build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.asi
+*.log
+*.bin
+__pycache__/
+
+# local only
+research/
+tools/
