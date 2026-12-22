@@ -7,7 +7,7 @@ Automatic lock-on for armed vehicles in GTA VI: the game's own reticle locks the
 **Compatible with ViceHook (ScriptHook VI)** on PC ports of GTA VI running build 1.0.2.1 (the Xbox build, PE timestamp
 1794606036). On any other build the mod does nothing.
 
-In the APC the lock works from the turret.
+Works in the P-996 LAZER, the APC and the Ridgway. In the APC the lock works from the turret.
 
 ![The Lazer locking a truck](screenshots/lazer-lock-truck.png)
 ![The APC turret locking a helicopter](screenshots/apc-lock-helicopter.png)
@@ -26,7 +26,7 @@ ViceRedline is free. If you'd like to support its development, you can donate on
 ## Install
 
 1. Copy `ViceRedline.asi` into your port's `mods` folder, next to `ViceHook.dll`.
-2. Start the game. `ViceHook.log` shows a `[ViceRedline] ready 1.0.1-alpha` line.
+2. Start the game. `ViceHook.log` shows a `[ViceRedline] ready 1.0.2-alpha` line.
 
 There are no keys or settings. To update, close the game and replace the old `ViceRedline.asi` with the new one. To
 uninstall, close the game and delete the file.

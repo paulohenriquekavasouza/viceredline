@@ -17,7 +17,7 @@
 
 namespace {
 
-#define VERSION "1.0.1-alpha"
+#define VERSION "1.0.2-alpha"
 const float kRange = 1000.f;      // m
 const float kEnter = 0.55f;       // a vehicle is picked only inside this share of the screen around the middle (0 middle .. 1 edge)
 const float kLeave = 0.70f;       // and the lock is let go at once past this one (the gap keeps the border from flickering)
@@ -32,8 +32,12 @@ const ULONGLONG kScanEvery = 200;  // ms
 // and a lock is let go past kApcLeave, so it does not flicker at the edge.
 const uint64_t kApcModel = 0x3E44C05A19E2EBBDull;
 const uint64_t kRidgwayModel = 0x4F0A932DE35A0E73ull;  // same short range as the APC
+const uint64_t kLazerModel = 0x6C0088BE0B1440A1ull;
 const float kApcRange = 250.f;    // m
 const float kApcLeave = 300.f;    // m
+// The only vehicles the mod locks from. The game shows its reticle for any vehicle weapon once it has a target, so without
+// this the Pumper's (firetruk2) water cannon locked too.
+bool locksFrom(uint64_t model) { return model == kLazerModel || model == kApcModel || model == kRidgwayModel; }
 // Smarter turret vehicles (APC, Ridgway): a vehicle driving at you is a threat and ranks up to kApproachBonus better (full
 // bonus at kApproachFull m/s of closing speed), and a lock within kHoldNear m stays until it is past kLeaveNear of the screen (the
 // turret swings fast up close, so the normal kLeave dropped near locks that were still in front of you).
@@ -1019,6 +1023,7 @@ void scriptMain() {
 #ifdef VICEREDLINE_DEV
         watch::tick(now);
 #endif
+        if (!locksFrom(carModel)) { picked = 0; handTargetToGame(0); continue; }
         if (now - scanned >= kScanEvery) {
             scanned = now;
             LARGE_INTEGER t0, t1, hz;
