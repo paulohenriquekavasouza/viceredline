@@ -26,15 +26,14 @@ ViceRedline is free. If you'd like to support its development, you can donate on
 ## Install
 
 1. Copy `ViceRedline.asi` into your port's `mods` folder, next to `ViceHook.dll`.
-2. Start the game. `ViceHook.log` shows a `[ViceRedline] ready 1.0.2-alpha` line.
+2. Start the game. `ViceHook.log` shows a `[ViceRedline] ready 1.0.3-alpha` line.
 
 There are no keys or settings. To update, close the game and replace the old `ViceRedline.asi` with the new one. To
 uninstall, close the game and delete the file.
 
 ## Known limits
 
-Alpha. The Ridgway's reticle does not animate (it shows the locked state at once), and a vehicle whose only occupant is
-a turret gunner can be skipped.
+Alpha. A vehicle whose only occupant is a turret gunner can be skipped.
 
 ## Build from source
 

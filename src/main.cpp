@@ -17,7 +17,7 @@
 
 namespace {
 
-#define VERSION "1.0.2-alpha"
+#define VERSION "1.0.3-alpha"
 const float kRange = 1000.f;      // m
 const float kEnter = 0.55f;       // a vehicle is picked only inside this share of the screen around the middle (0 middle .. 1 edge)
 const float kLeave = 0.70f;       // and the lock is let go at once past this one (the gap keeps the border from flickering)
@@ -48,7 +48,8 @@ void log(const char* f, ...) {
     char line[320] = "[ViceRedline] ";
     va_list args;
     va_start(args, f);
-    std::vsnprintf(line + 11, sizeof line - 11, f, args);
+    const size_t n = std::strlen(line);
+    std::vsnprintf(line + n, sizeof line - n, f, args);
     va_end(args);
     logLine(line);
 }
@@ -851,9 +852,10 @@ void dumpVehicle(const char* why) {
     log("vehicle dump (%s): extras on:%s", why, extras.empty() ? " none" : extras.c_str());
 }
 
-// Test helpers: numpad "-" puts you in a new Lazer (key 0x6C0088BE0B1440A1, as Diezel logs it) 400 m above where you
-// are, already flying; numpad "*" in a Police APC (0x3E44C05A19E2EBBD) 8 m ahead with its turret kit (preset 0xC1445B20,
-// applied as Diezel does: native 0x6641A3E95C5A9BCF a few frames after the spawn). Your old vehicle stays where it was.
+// Test helpers: numpad "-" puts you in a new Ridgway 8 m ahead; Ctrl + numpad "-" in a new Lazer (key 0x6C0088BE0B1440A1, as Diezel logs it) 400 m above where you
+// are, already flying; numpad "*" in an armed APC (spawnArmedApc).
+// The APC preset 0x871A2B9B has the same 25 parts as 0xC1445B20 (machine gun only) but for the turret: 7D49571E instead of 07B616D2.
+// Your old vehicle stays where it was.
 void spawnForTest(const char* name, uint64_t key, float up, float ahead, float speed, uint32_t preset) {
     const Ped me = PLAYER::PLAYER_PED_ID();
     if (!ENTITY::DOES_ENTITY_EXIST(me)) return;
@@ -886,6 +888,79 @@ void spawnForTest(const char* name, uint64_t key, float up, float ahead, float s
     log("%s: spawned at (%.0f, %.0f, %.0f)%s", name, pos.x, pos.y, pos.z, preset ? " with its preset" : "");
     WAIT(500);
     dumpVehicle(name);
+}
+
+// Numpad "*": an APC that has its weapons. With the preset applied and you put in at once it had the turret's model but no
+// weapon (22/12/2026), so this waits for the parts first, asks the game for the weapon, gets you out and in again, and then
+// goes through its other presets, each on a new APC, until one gives a weapon. Every step is logged.
+int weaponIndex(uintptr_t ped) {  // the vehicle weapon the game has selected for you, -1: none (what 0x144F3F430 is given)
+    __try {
+        const uintptr_t c = game::ready() && ped ? game::at<uintptr_t (*)(uint32_t)>(0x4F3A1D0)(*reinterpret_cast<const uint32_t*>(ped + 0x9C)) : 0;
+        return c ? *reinterpret_cast<const int*>(c + 0x14C0) : -2;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return -3; }
+}
+bool armed(const char* step, uint32_t preset) {
+    const Ped me = PLAYER::PLAYER_PED_ID();
+    uint32_t w = 0;
+    for (int waited = 0; waited < 2000 && !(w = vehicleWeapon(me)); waited += 100) WAIT(100);
+    BOOL set = FALSE;
+    if (w != 0x153CA05Fu) {
+        set = WEAPON::SET_CURRENT_PED_VEHICLE_WEAPON(me, Hash(0x153CA05Fu));
+        WAIT(300);
+    }
+    const uint32_t now = vehicleWeapon(me);
+    log("apc try %08X, %s: weapon %08X, asked for the missiles: %d, weapon now %08X, index %d", preset, step, w, set, now, weaponIndex(game::pointerOf(me)));
+    return now == 0x153CA05Fu;
+}
+void spawnArmedApc() {
+    const Ped me = PLAYER::PLAYER_PED_ID();
+    if (!ENTITY::DOES_ENTITY_EXIST(me)) return;
+    if (PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) { showNotification("ViceRedline: get out of the vehicle first"); return; }
+    const Vector3 home = ENTITY::GET_ENTITY_COORDS(me, TRUE);
+    const float heading = ENTITY::GET_ENTITY_HEADING(me), h = heading * 0.0174533f;
+    const Vector3 pos{home.x - std::sin(h) * 8.f, home.y + std::cos(h) * 8.f, home.z + 0.5f};
+    showNotification("ViceRedline: looking for an armed APC, wait");
+    const uint32_t presets[] = {0x871A2B9Bu, 0u, 0xACE2C9DFu, 0x823F16EEu, 0xC1445B20u};  // 0: as it comes
+    for (const uint32_t preset : presets) {
+        vh::invoke<void>(0x9DB903CF05D701C5ull, kApcModel, FALSE);  // REQUEST_MODEL with the 64-bit key
+        for (int waited = 0; waited < 5000 && !vh::invoke<BOOL>(0x622A2E49ED7C4747ull, kApcModel); waited += 50) {
+            WAIT(50);
+            vh::invoke<void>(0x9DB903CF05D701C5ull, kApcModel, FALSE);
+        }
+        Vehicle v{};
+        const BOOL ok = spawnVehicle(kApcModel, pos, heading, &v);
+        vh::invoke<void>(0xD742B065B5269106ull, kApcModel);  // SET_MODEL_AS_NO_LONGER_NEEDED
+        if (!ok || !ENTITY::DOES_ENTITY_EXIST(v)) { log("apc try %08X: spawn failed", preset); continue; }
+        for (int i = 0; i < 3; ++i) WAIT(0);
+        if (preset) vh::invoke<void>(0x6641A3E95C5A9BCFull, v, uint64_t(preset));
+        WAIT(1500);  // its parts load
+        if (!ENTITY::DOES_ENTITY_EXIST(v)) { log("apc try %08X: gone", preset); continue; }
+        log("apc try %08X: items on:%s", preset, hashList(0xA94B764BC661FD57ull, v).c_str());
+        const auto enter = [&] {
+            PED::SET_PED_INTO_VEHICLE(me, v, -1);
+            for (int i = 0; i < 30 && PED::GET_VEHICLE_PED_IS_USING(me, FALSE) != v; ++i) WAIT(0);
+            VEHICLE::SET_VEHICLE_ENGINE_ON(v, TRUE, TRUE, FALSE);
+        };
+        const auto leave = [&] {
+            ENTITY::SET_ENTITY_COORDS(me, home, FALSE, FALSE, FALSE, FALSE, 0.f);
+            WAIT(300);
+            return !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE);
+        };
+        enter();
+        bool got = armed("got in", preset);
+        if (!got && leave()) { enter(); got = armed("got in again", preset); }
+        if (got) {
+            dumpVehicle("armed apc");
+            showNotification("ViceRedline: armed APC ready");
+            return;
+        }
+        if (preset == presets[4]) break;  // the last one stays
+        if (!leave()) { log("apc try %08X: still in it, stopped", preset); break; }
+        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
+        VEHICLE::DELETE_VEHICLE(reinterpret_cast<Any>(&v));
+        WAIT(200);
+    }
+    showNotification("ViceRedline: no preset gave the APC its missiles");
 }
 
 // Hot reload: when a plugin in this folder changes (name, size or write time), ViceHook reloads every plugin, as Insert
@@ -931,6 +1006,118 @@ void hotReloadTick() {
 }
 
 #endif
+
+// The Ridgway's rockets as a lock weapon. In the game's data the Lazer's and the APC's missiles are one weapon with flag 7
+// and ammo with a lock time of 0.75 s; the Ridgway's has no flag and 0 s, so its reticle went straight to red and stood still.
+// While you hold it, its loaded data gets those values, in memory only: the times, the three ammo fields that are 1 on the
+// Lazer (+0x230..+0x238, meaning unknown) and the flags. Changed only if it holds what the files do, and put back afterwards.
+namespace ridgway {
+uintptr_t def = 0, base = 0, ammo = 0;  // what is changed now, 0: nothing
+#ifdef VICEREDLINE_DEV
+bool on = true;  // numpad "+", to compare
+#else
+const bool on = true;
+#endif
+bool warned = false;
+struct Field { int off; uint32_t was, now; };
+const Field kFields[] = {{0x218, 0, 0x3F400000}, {0x21C, 0, 0x3E19999A}, {0x230, 0, 0x3F800000}, {0x234, 0, 0x3F800000}, {0x238, 0, 0x3F800000}};
+// The flags stand twice: in the vehicle weapon (+0x74 / +0x78) and in the weapon's own data (+0x348 / +0x34C). The APC's missiles
+// have 7, 8, 41; the Ridgway's 41 and 49. The game places the reticle on screen in 0x140B19260: with 49 in the weapon's own
+// data it is a fixed point, without it and with 7 in the vehicle weapon it follows the locked target.
+const uint32_t kFlagsWas[2] = {0u, 0x00020200u}, kFlagsNow[2] = {0x180u, 0x00000200u};
+volatile uint32_t& u32(uintptr_t p) { return *reinterpret_cast<volatile uint32_t*>(p); }
+uintptr_t ptr(uintptr_t p) { return p ? *reinterpret_cast<const uintptr_t*>(p) : 0; }
+
+void restore() {
+    if (!def) return;
+    __try {
+        if (ammo && u32(ammo + 8) == 0x454EA14Bu)
+            for (const Field& f : kFields) if (u32(ammo + f.off) == f.now) u32(ammo + f.off) = f.was;
+        for (const uintptr_t f : {def + 0x74, base + 0x348})
+            if (u32(f) == kFlagsNow[0] && u32(f + 4) == kFlagsNow[1]) { u32(f) = kFlagsWas[0]; u32(f + 4) = kFlagsWas[1]; }
+        dlog("ridgway: weapon data put back");
+    } __except (EXCEPTION_EXECUTE_HANDLER) { dlog("ridgway: weapon data gone before it could be put back"); }
+    def = base = ammo = 0;
+}
+
+// The selected vehicle weapon and the ammo data the reticle's state function (0x1407C7F20) reads the lock time from:
+// w, its definition [w+0x28], the weapon data [definition+0x28], then [[data+0x110] + 8 * [w+0x14]] (count: word at +0x118),
+// its +0x30 is the shot info, of class 7E6720C3 when it has a lock time, whose +0x10 is the ammo data.
+struct Weapon { uintptr_t def, data, base, ammo; uint32_t index, count; bool lockClass; };
+Weapon find(uintptr_t ped) {
+    Weapon r{};
+    const uintptr_t c = game::at<uintptr_t (*)(uint32_t)>(0x4F3A1D0)(u32(ped + 0x9C));
+    const uintptr_t w = c ? game::at<uintptr_t (*)(uintptr_t, uint32_t)>(0xB1C590)(ptr(c + 0x1420), u32(c + 0x14C0)) : 0;
+    r.def = w ? ptr(w + 0x28) : 0;
+    r.data = r.def ? ptr(r.def + 0x28) : 0;
+    if (!r.data) return r;
+    r.base = ptr(r.data + 0x10);  // as the files have it, less the first 0x40 bytes: its id at +8
+    r.index = u32(w + 0x14);
+    r.count = *reinterpret_cast<const uint16_t*>(r.data + 0x118);
+    if (r.index >= r.count) return r;
+    const uintptr_t slot = ptr(ptr(r.data + 0x110) + 8ull * r.index), info = slot ? ptr(slot + 0x30) : 0;
+    if (!info) return r;
+    r.lockClass = (*reinterpret_cast<bool (**)(uintptr_t, uint32_t)>(ptr(info) + 8))(info, 0x7E6720C3u);
+    r.ammo = ptr(info + 0x10);
+    return r;
+}
+
+void apply(uintptr_t ped) {
+    if (def || !on || !ped || !game::ready()) return;
+    __try {
+        const Weapon w = find(ped);
+        if (!w.data) return;
+        if (!w.base || u32(w.base + 8) != 0x73F7C04Bu || u32(w.base + 0x348) != kFlagsWas[0] || u32(w.base + 0x34C) != kFlagsWas[1] ||
+            u32(w.def + 0x74) != kFlagsWas[0] || u32(w.def + 0x78) != kFlagsWas[1]) {
+            if (!warned) log("ridgway: weapon flags not as in the files, left alone");
+            warned = true;
+            return;
+        }
+        // The ammo is changed only when it is the one in the files, value by value.
+        bool ok = w.lockClass && w.ammo && u32(w.ammo + 8) == 0x454EA14Bu && u32(w.ammo + 0x228) == 0x41F00000u;
+        for (const Field& f : kFields) ok = ok && u32(w.ammo + f.off) == f.was;
+        def = w.def; base = w.base; ammo = ok ? w.ammo : 0;
+        if (ammo) for (const Field& f : kFields) u32(ammo + f.off) = f.now;
+        for (const uintptr_t f : {def + 0x74, base + 0x348}) { u32(f) = kFlagsNow[0]; u32(f + 4) = kFlagsNow[1]; }
+        dlog("ridgway: weapon data changed: flags in both places, lock time %s", ammo ? "0.75 s" : "NOT changed (ammo not as in the files)");
+    } __except (EXCEPTION_EXECUTE_HANDLER) { if (!warned) log("ridgway: exception reading the weapon"); warned = true; }
+}
+
+#ifdef VICEREDLINE_DEV
+// Once per weapon: its flags and ammo data, to compare the Ridgway's with the Lazer's and the APC's.
+void describe(uint32_t weapon, uintptr_t ped) {
+    if (!ped || !game::ready()) return;
+    __try {
+        const Weapon w = find(ped);
+        if (!w.data) { log("shot info %08X: none", weapon); return; }
+        const bool a = w.ammo && readable(w.ammo, 0x240), b = w.base && readable(w.base, 0x360);
+        const auto at = [&](int off) { return a ? u32(w.ammo + off) : 0u; };
+        log("shot info %08X: flags %08X %08X, own data %08X flags %08X %08X fixed point %.3f %.3f, ammo %u of %u, lock class %d, id %08X, +218 %08X +21C %08X +228 %08X +230 %08X +234 %08X +238 %08X", weapon,
+            u32(w.def + 0x74), u32(w.def + 0x78), b ? u32(w.base + 8) : 0u, b ? u32(w.base + 0x348) : 0u, b ? u32(w.base + 0x34C) : 0u,
+            b ? *reinterpret_cast<const float*>(w.base + 0x24C) : 0.f, b ? *reinterpret_cast<const float*>(w.base + 0x250) : 0.f, w.index, w.count, w.lockClass, at(8), at(0x218), at(0x21C), at(0x228), at(0x230), at(0x234), at(0x238));
+    } __except (EXCEPTION_EXECUTE_HANDLER) { log("shot info %08X: exception", weapon); }
+}
+#endif
+
+// Each frame, with the vehicle weapon you hold (0: none or on foot).
+void tick(uint32_t weapon, uintptr_t ped) {
+#ifdef VICEREDLINE_DEV
+    static uint32_t was = 0;
+    if (weapon != was) { was = weapon; if (weapon) describe(weapon, ped); }
+#endif
+    if (weapon == 0x33B3A657u) apply(ped); else { restore(); warned = false; }
+}
+
+#ifdef VICEREDLINE_DEV
+void toggle() {
+    restore();
+    on = !on;
+    warned = false;
+    showNotification(on ? "ViceRedline: Ridgway test on" : "ViceRedline: Ridgway test off");
+    log("ridgway: test %s", on ? "on" : "off");
+}
+#endif
+}  // namespace ridgway
 
 void scriptMain() {
 #ifdef VICEREDLINE_DEV
@@ -978,17 +1165,30 @@ void scriptMain() {
         if (dumpDown && !dumpKey) dumpVehicle("numpad /");
         dumpKey = dumpDown;
         const bool lazerDown = (GetAsyncKeyState(VK_SUBTRACT) & 0x8000) != 0, apcDown = (GetAsyncKeyState(VK_MULTIPLY) & 0x8000) != 0;
-        if (lazerDown && !lazerKey) spawnForTest("lazer", 0x6C0088BE0B1440A1ull, 400.f, 0.f, 80.f, 0);
-        if (apcDown && !apcKey) spawnForTest("apc", 0x3E44C05A19E2EBBDull, 0.5f, 8.f, 0.f, 0xC1445B20u);
+        if (lazerDown && !lazerKey) {
+            if (GetAsyncKeyState(VK_CONTROL) & 0x8000) spawnForTest("lazer", kLazerModel, 400.f, 0.f, 80.f, 0);
+            else spawnForTest("ridgway", kRidgwayModel, 0.5f, 8.f, 0.f, 0);  // comes with its weapon, no preset needed
+        }
+        if (apcDown && !apcKey) { picked = 0; handTargetToGame(0); spawnArmedApc(); }
         lazerKey = lazerDown;
         apcKey = apcDown;
+        static bool toggleKey = false;
+        const bool toggleDown = (GetAsyncKeyState(VK_ADD) & 0x8000) != 0;
+        if (toggleDown && !toggleKey) ridgway::toggle();
+        toggleKey = toggleDown;
 #endif
         const ULONGLONG now = GetTickCount64();
         const Ped me = PLAYER::PLAYER_PED_ID();
-        if (!ENTITY::DOES_ENTITY_EXIST(me) || !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) { picked = 0; handTargetToGame(0); continue; }
+        if (!ENTITY::DOES_ENTITY_EXIST(me) || !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) {
+            ridgway::restore();
+            picked = 0;
+            handTargetToGame(0);
+            continue;
+        }
         const Vehicle car = PED::GET_VEHICLE_PED_IS_USING(me, FALSE);
         if (!ENTITY::DOES_ENTITY_EXIST(car) || !game::ready()) continue;
         const uint32_t weapon = vehicleWeapon(me);
+        ridgway::tick(weapon, game::pointerOf(me));
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
         float fov = CAM::GET_GAMEPLAY_CAM_FOV();
         if (!(fov > 10.f && fov < 120.f)) fov = 50.f;
@@ -1181,7 +1381,7 @@ void scriptMain() {
 
 }  // namespace
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(module);
 #ifdef VICEREDLINE_DEV
@@ -1189,6 +1389,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 #endif
         scriptRegister(module, scriptMain);
     } else if (reason == DLL_PROCESS_DETACH) {
+        if (!exiting) ridgway::restore();  // unloaded with the game running: the next copy expects the game's own data
         scriptUnregister(module);
     }
     return TRUE;
