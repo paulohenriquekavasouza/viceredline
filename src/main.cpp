@@ -185,13 +185,63 @@ void onKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL up) {
 }
 bool modeTakes(bool isAircraft) { return g_mode == kHybrid || (g_mode == kAir) == isAircraft; }
 
-// The pause menu and the map stop this script and ViceHook keeps the last frame it drew, so nothing may be drawn from the frame
-// the game is told to open them (found with ViceBridge). Asked once a frame.
+// The pause stops this script at once and ViceHook keeps the last frame it drew, text and all. The game script ViceHook runs this
+// in has a mark that says whether the pause stops it (the one SET_THIS_SCRIPT_CAN_BE_PAUSED writes). It is off while text is up:
+// one more frame then runs in the pause, draws nothing and puts the mark back. Read in the executable, build 1794606036 only.
+namespace pause {
+bool text = false;     // text was drawn in the last frame
+uintptr_t held = 0;    // the game script whose mark is off, 0: none
+uintptr_t base() {
+    static const uintptr_t b = getGameVersion() == 1794606036u ? reinterpret_cast<uintptr_t>(getGameBase()) : 0;
+    return b;
+}
+// The game's own question, with its three reasons to be paused.
+bool on() {
+    const uintptr_t b = base();
+    return b && (*reinterpret_cast<volatile uint8_t*>(b + 0xABBE2E0) || *reinterpret_cast<volatile uint8_t*>(b + 0x7446278) ||
+                 *reinterpret_cast<volatile uint8_t*>(b + 0xABBE2E1));
+}
+void release() {
+    if (!held) return;
+    __try {  // it may have ended since: only if the game still lists it
+        const auto list = *reinterpret_cast<uintptr_t**>(base() + 0x9DF7858);
+        for (int i = 0, n = *reinterpret_cast<uint16_t*>(base() + 0x9DF7860); list && i < n; ++i)
+            if (list[i] == held) { *reinterpret_cast<uint8_t*>(held + 0x39E) = 1; break; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    held = 0;
+}
+void hold() {
+    if (!base()) return;
+    __try {
+        const uintptr_t running = *reinterpret_cast<uintptr_t*>(*reinterpret_cast<uintptr_t*>(__readgsqword(0x58)) + 0x1478);
+        const uintptr_t script = running ? *reinterpret_cast<uintptr_t*>(running + 8) : 0;
+        if (script == held) return;
+        release();
+        // the game's own check that it is a script of its usual kind
+        if (!script || *reinterpret_cast<uintptr_t*>(*reinterpret_cast<uintptr_t*>(script) + 0x58) != base() + 0x4870) return;
+        uint8_t& stops = *reinterpret_cast<uint8_t*>(script + 0x39E);
+        if (stops != 1) return;  // the pause doesn't stop it anyway
+        stops = 0;
+        held = script;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+}  // namespace pause
+
+// Whether text may be drawn. Asked once a frame.
 bool drawAllowed(ULONGLONG now) {
     static ULONGLONG lastFrame = 0, resume = 0, lastAdvance = 0;
     static int clock = 0;
-    if (lastFrame && now - lastFrame > 700) resume = now + 65;
+    static bool paused = false;
+    if (lastFrame && now - lastFrame > 700) {
+        dlog("pause: back after %.1f s without a frame, text %s", (now - lastFrame) / 1000.0, pause::text ? "LEFT ON SCREEN" : "not on screen");
+        resume = now + 65;
+    }
     const int gameTime = MISC::GET_GAME_TIMER();
+    if ((pause::on() && gameTime == clock) != paused) {
+        paused = !paused;
+        dlog("pause: %s, text was %s, %llu ms since the last frame", paused ? "on" : "off", pause::text ? "up, now cleared" : "not up", now - lastFrame);
+    }
+    if (paused) resume = now + 65;
     if (gameTime != clock) lastAdvance = now;
     clock = gameTime;
     lastFrame = now;
@@ -201,7 +251,10 @@ bool drawAllowed(ULONGLONG now) {
     if (pid != GetCurrentProcessId() || (GetAsyncKeyState(VK_ESCAPE) & 0x8000) || PAD::IS_CONTROL_PRESSED(0, kPause) ||
         PAD::IS_CONTROL_PRESSED(0, kPauseAlternate) || PAD::IS_CONTROL_PRESSED(0, kMap))
         resume = now + 500;
-    return now >= resume && now - lastAdvance < 120 && !CAM::IS_SCREEN_FADED_OUT();
+    const bool may = now >= resume && now - lastAdvance < 120 && !CAM::IS_SCREEN_FADED_OUT();
+    if (!may || !pause::text) pause::release();
+    pause::text = false;
+    return may;
 }
 
 // Under the reticle, for a locked aircraft: how far it is, how fast it goes, from its position every quarter of a second, and the
@@ -226,6 +279,8 @@ void readout(uintptr_t target, const Vector3& pos, float d, float hit, bool draw
     y += 0.021f;  // just clear of the reticle
     drawText(text, x + 0.0008f, y + 0.0014f, 0.015f, 0x000000C0, 1);
     drawText(text, x, y, 0.015f, 0xFFFFFFF0, 1);
+    pause::text = true;
+    pause::hold();
 }
 
 // The weapon of the vehicle you're in, 0 when the game says you hold none.
@@ -1771,6 +1826,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
                 GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "unloadHandlerRegister"))) onUnloading(module, onUnload);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (!exiting) {  // unloaded with the game running: the next copy expects the game's own data and code
+            pause::release();
             ridgway::restore();
             flight::speed(0);
             flight::restore(0, GetTickCount64());
