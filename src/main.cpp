@@ -27,20 +27,33 @@ const float kMinSize = 0.04f;     // half-screen-heights: no vehicle looks small
 const float kNearWeight = 5.f;     // score per kRange of distance: a near vehicle beats a far one a bit more centred (was 0.25)
 const float kAspect = 16.f / 9.f; // ponytail: assumed; read the window's size if ultrawide matters
 const ULONGLONG kScanEvery = 200;  // ms
-// Driving the Police APC (3E44C05A19E2EBBD) or the Ridgway: ground vehicles and boats are picked only this near (aircraft
-// up to kAirRange), and a lock is let go past kApcLeave, so it does not flicker at the edge.
+// Driving the Police APC (3E44C05A19E2EBBD) or the Ridgway: vehicles are picked only this near (the Ridgway takes aircraft up to
+// kAirRange), and a lock is let go past kApcLeave, so it does not flicker at the edge.
 const uint64_t kApcModel = 0x3E44C05A19E2EBBDull;
 const uint64_t kRidgwayModel = 0x4F0A932DE35A0E73ull;  // same short range as the APC
 const uint64_t kLazerModel = 0x6C0088BE0B1440A1ull;
 const float kApcRange = 250.f;    // m
 const float kApcLeave = 300.f;    // m
-const float kAirRange = 8000.f;  // m: both against aircraft, as anti-air vehicles (a missile was seen flying 10 km)
+const float kAirRange = 8000.f;  // m: the Ridgway against aircraft, as an anti-air vehicle (a missile was seen flying 10 km)
+// ViceSentry locks aircraft from the APC. The game has one lock for both mods. Each says how it stands in a variable of the game's
+// process, taken back as it unloads: "1" the lock is its own, "0" it is not. In the APC ViceSentry decides which of the two has it.
+// Neither takes it before the other has let go.
+wchar_t sentry() {  // what ViceSentry says, 0: not loaded
+    wchar_t v[4];
+    return GetEnvironmentVariableW(L"VICESENTRY", v, 4) ? v[0] : 0;
+}
+void say(bool mine) {
+    static int said = -1;
+    if (said == int(mine)) return;
+    said = mine;
+    SetEnvironmentVariableW(L"VICEREDLINE", mine ? L"1" : L"0");
+}
 // The only vehicles the mod locks from. The game shows its reticle for any vehicle weapon once it has a target, so without
 // this the Pumper's (firetruk2) water cannon locked too.
-// The APC has other weapons too: there everything is for its missile turret alone.
+// The APC has other weapons too: only its missile turret locks, and not while ViceSentry has the lock.
 const uint32_t kApcMissiles = 0x153CA05Fu;
 bool locksFrom(uint64_t model, uint32_t weapon) {
-    return model == kApcModel ? weapon == kApcMissiles : model == kLazerModel || model == kRidgwayModel;
+    return model == kApcModel ? weapon == kApcMissiles && sentry() != L'1' : model == kLazerModel || model == kRidgwayModel;
 }
 // Smarter turret vehicles (APC, Ridgway): a vehicle driving at you is a threat and ranks up to kApproachBonus better (full
 // bonus at kApproachFull m/s of closing speed), and a lock within kHoldNear m stays until it is past kLeaveNear of the screen (the
@@ -175,15 +188,6 @@ bool spotOf(const Vector3& at, const Vector3& me, Spot& s, float range) {
     s.off = std::sqrt(dx * dx * kAspect * kAspect + dy * dy);
     return true;
 }
-
-// What the mod locks: numpad + goes through the three, in a vehicle that locks. Ground takes boats too.
-enum Mode { kHybrid, kAir, kGround, kModes };
-int g_mode = kHybrid;
-volatile bool g_modeKey = false;
-void onKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL up) {
-    if (key == VK_ADD && !up && !wasDown) g_modeKey = true;
-}
-bool modeTakes(bool isAircraft) { return g_mode == kHybrid || (g_mode == kAir) == isAircraft; }
 
 // The pause stops this script at once and ViceHook keeps the last frame it drew, text and all. The game script ViceHook runs this
 // in has a mark that says whether the pause stops it (the one SET_THIS_SCRIPT_CAN_BE_PAUSED writes). It is off while text is up:
@@ -382,18 +386,22 @@ const Patch kTimerSearch = {0xD77708, {0x00, 0x00, 0xA8, 0x20, 0x75, 0x26, 0xA8,
 const Patch kTimerAim = {0x9556B8, {0x0F, 0x85, 0x51, 0xFE, 0xFF, 0xFF, 0xC5, 0xFA},
                                    {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xC5, 0xFA}};
 
+// ViceSentry changes the same code while it has a lock, and changing vehicles can have both at it for a frame. So the code itself is
+// looked at every tick: a change that is there already is not taken over, one that is gone is made again.
 void holdKeep(bool on) {
     static struct { const Patch& p; bool held, broken; } all[] = {{kKeep}, {kClear}, {kTimerSearch}, {kTimerAim}};
     if (!ready()) return;
     for (auto& h : all) {
-        if (on == h.held || h.broken) continue;
-        if (memcmp(at<uint8_t*>(h.p.rva), h.held ? h.p.on : h.p.off, 8)) {
+        if (h.broken || (!on && !h.held)) continue;
+        const uint8_t* code = at<uint8_t*>(h.p.rva);
+        const bool isOn = !memcmp(code, h.p.on, 8);
+        if (!isOn && memcmp(code, h.p.off, 8)) {
             h.broken = true;
             log("keep lock: code at %llX not as expected, left alone", static_cast<unsigned long long>(h.p.rva));
             continue;
         }
-        store(h.p, on);
-        h.held = on;
+        if (on != isOn) { store(h.p, on); h.held = on; }
+        else if (!on) h.held = false;
     }
 }
 
@@ -717,11 +725,14 @@ void reticleLock(uintptr_t want) {
     }
 }
 
-// The vehicle (pointer) the reticle locks, 0: none.
-void handTargetToGame(uintptr_t want) {
-    if (!game::ready()) return;
+// The vehicle (pointer) the reticle locks, 0: none. Whether the lock is there: it waits until ViceSentry has let go of its own.
+bool handTargetToGame(uintptr_t want) {
+    if (!game::ready()) return false;
     // ponytail: 0x142C2FA90's patch (holdCamera) went on in 0.9.0 and the camera still turned, so it stays off.
-    reticleLock(want);
+    const bool take = want && sentry() != L'1';
+    reticleLock(take ? want : 0);
+    say(take);
+    return take;
 }
 
 
@@ -869,8 +880,7 @@ void dumpVehicle(const char* why) {
 }
 
 // Test helpers: numpad "-" puts you in a new Ridgway 8 m ahead; Ctrl + numpad "-" in a new Lazer (key 0x6C0088BE0B1440A1, as Diezel logs it) 400 m above where you
-// are, already flying; numpad "*" in an armed APC (spawnArmedApc).
-// The APC preset 0x871A2B9B has the same 25 parts as 0xC1445B20 (machine gun only) but for the turret: 7D49571E instead of 07B616D2.
+// are, already flying. The APC's own is in ViceSentry (numpad "*").
 // Your old vehicle stays where it was.
 void spawnForTest(const char* name, uint64_t key, float up, float ahead, float speed, uint32_t preset) {
     const Ped me = PLAYER::PLAYER_PED_ID();
@@ -904,79 +914,6 @@ void spawnForTest(const char* name, uint64_t key, float up, float ahead, float s
     log("%s: spawned at (%.0f, %.0f, %.0f)%s", name, pos.x, pos.y, pos.z, preset ? " with its preset" : "");
     WAIT(500);
     dumpVehicle(name);
-}
-
-// Numpad "*": an APC that has its weapons. With the preset applied and you put in at once it had the turret's model but no
-// weapon (22/12/2026), so this waits for the parts first, asks the game for the weapon, gets you out and in again, and then
-// goes through its other presets, each on a new APC, until one gives a weapon. Every step is logged.
-int weaponIndex(uintptr_t ped) {  // the vehicle weapon the game has selected for you, -1: none (what 0x144F3F430 is given)
-    __try {
-        const uintptr_t c = game::ready() && ped ? game::at<uintptr_t (*)(uint32_t)>(0x4F3A1D0)(*reinterpret_cast<const uint32_t*>(ped + 0x9C)) : 0;
-        return c ? *reinterpret_cast<const int*>(c + 0x14C0) : -2;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return -3; }
-}
-bool armed(const char* step, uint32_t preset) {
-    const Ped me = PLAYER::PLAYER_PED_ID();
-    uint32_t w = 0;
-    for (int waited = 0; waited < 2000 && !(w = vehicleWeapon(me)); waited += 100) WAIT(100);
-    BOOL set = FALSE;
-    if (w != kApcMissiles) {
-        set = WEAPON::SET_CURRENT_PED_VEHICLE_WEAPON(me, Hash(kApcMissiles));
-        WAIT(300);
-    }
-    const uint32_t now = vehicleWeapon(me);
-    log("apc try %08X, %s: weapon %08X, asked for the missiles: %d, weapon now %08X, index %d", preset, step, w, set, now, weaponIndex(game::pointerOf(me)));
-    return now == kApcMissiles;
-}
-void spawnArmedApc() {
-    const Ped me = PLAYER::PLAYER_PED_ID();
-    if (!ENTITY::DOES_ENTITY_EXIST(me)) return;
-    if (PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) { showNotification("ViceRedline: get out of the vehicle first"); return; }
-    const Vector3 home = ENTITY::GET_ENTITY_COORDS(me, TRUE);
-    const float heading = ENTITY::GET_ENTITY_HEADING(me), h = heading * 0.0174533f;
-    const Vector3 pos{home.x - std::sin(h) * 8.f, home.y + std::cos(h) * 8.f, home.z + 0.5f};
-    showNotification("ViceRedline: looking for an armed APC, wait");
-    const uint32_t presets[] = {0x871A2B9Bu, 0u, 0xACE2C9DFu, 0x823F16EEu, 0xC1445B20u};  // 0: as it comes
-    for (const uint32_t preset : presets) {
-        vh::invoke<void>(0x9DB903CF05D701C5ull, kApcModel, FALSE);  // REQUEST_MODEL with the 64-bit key
-        for (int waited = 0; waited < 5000 && !vh::invoke<BOOL>(0x622A2E49ED7C4747ull, kApcModel); waited += 50) {
-            WAIT(50);
-            vh::invoke<void>(0x9DB903CF05D701C5ull, kApcModel, FALSE);
-        }
-        Vehicle v{};
-        const BOOL ok = spawnVehicle(kApcModel, pos, heading, &v);
-        vh::invoke<void>(0xD742B065B5269106ull, kApcModel);  // SET_MODEL_AS_NO_LONGER_NEEDED
-        if (!ok || !ENTITY::DOES_ENTITY_EXIST(v)) { log("apc try %08X: spawn failed", preset); continue; }
-        for (int i = 0; i < 3; ++i) WAIT(0);
-        if (preset) vh::invoke<void>(0x6641A3E95C5A9BCFull, v, uint64_t(preset));
-        WAIT(1500);  // its parts load
-        if (!ENTITY::DOES_ENTITY_EXIST(v)) { log("apc try %08X: gone", preset); continue; }
-        log("apc try %08X: items on:%s", preset, hashList(0xA94B764BC661FD57ull, v).c_str());
-        const auto enter = [&] {
-            PED::SET_PED_INTO_VEHICLE(me, v, -1);
-            for (int i = 0; i < 30 && PED::GET_VEHICLE_PED_IS_USING(me, FALSE) != v; ++i) WAIT(0);
-            VEHICLE::SET_VEHICLE_ENGINE_ON(v, TRUE, TRUE, FALSE);
-        };
-        const auto leave = [&] {
-            ENTITY::SET_ENTITY_COORDS(me, home, FALSE, FALSE, FALSE, FALSE, 0.f);
-            WAIT(300);
-            return !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE);
-        };
-        enter();
-        bool got = armed("got in", preset);
-        if (!got && leave()) { enter(); got = armed("got in again", preset); }
-        if (got) {
-            dumpVehicle("armed apc");
-            showNotification("ViceRedline: armed APC ready");
-            return;
-        }
-        if (preset == presets[4]) break;  // the last one stays
-        if (!leave()) { log("apc try %08X: still in it, stopped", preset); break; }
-        ENTITY::SET_ENTITY_AS_MISSION_ENTITY(v, TRUE, TRUE);
-        VEHICLE::DELETE_VEHICLE(reinterpret_cast<Any>(&v));
-        WAIT(200);
-    }
-    showNotification("ViceRedline: no preset gave the APC its missiles");
 }
 
 // Hot reload: when a plugin in this folder changes (name, size or write time), ViceHook reloads every plugin, as Insert
@@ -1123,6 +1060,8 @@ void tick(uint32_t weapon, uintptr_t ped) {
 // How long the missiles fly before they blow up on their own: +0x58 and +0x60 of their ammo data, 5 s for the Lazer's and the APC's
 // (one ammo) and 10 s for the Ridgway's, so far targets were never reached. Both go to 45 s in memory while you hold the weapon,
 // and back 45 s after you last did (a missile in the air may read them live). The same data serves everyone who fires that missile.
+// Not for the APC, which has the published 1.0.3's plain lock here. ViceSentry does the same with the ammo it shares with the Lazer: what
+// the other puts back is changed again while it is needed here.
 // Seen in the game with 30 s (28/12/2026): missiles without a target were gone at 30.1 s, 4600 m away.
 namespace flight {
 const uint32_t kLong = 0x42340000u;  // 45 s
@@ -1138,7 +1077,9 @@ void put(Ammo& a, uint32_t from, uint32_t to) {
 }
 void restore(ULONGLONG unusedFor, ULONGLONG now) {
     for (Ammo& a : ammos)
-        if (a.at && now - a.held >= unusedFor) { put(a, kLong, a.was); a.at = 0; dlog("flight: %08X back to its own flight time", a.id); }
+        if (!a.at) continue;
+        else if (now - a.held < unusedFor) put(a, a.was, kLong);
+        else { put(a, kLong, a.was); a.at = 0; dlog("flight: %08X back to its own flight time", a.id); }
 }
 uintptr_t ammoOf(uintptr_t ped, uint32_t& id) {
     __try {
@@ -1148,59 +1089,24 @@ uintptr_t ammoOf(uintptr_t ped, uint32_t& id) {
         return w.ammo;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
-// The APC's missiles leave as fast as the locked target asks for (+0x78, read at launch: 0x143B0D3C1), the game's own 70 m/s being the
-// least. In the air they do a bit over twice that: 155 m/s on average from 70, 408 from 200, which was too fast to turn into near
-// aircraft (28/12/2026). The Lazer fires the same ammo, so this stays on only while you are in the APC.
-const uint32_t kLaunchWas = 0x428C0000u;                // 70 m/s
-const float kLaunchMin = 70.f, kLaunchMax = 650.f;      // m/s
-const float kLaunchAir = 100.f;                         // m/s: the least against aircraft
-const float kInAir = 2.1f;                              // speed in the air / launch speed, up to about
-const float kAirMost = 600.f;                           // m/s: a launch at 500 went no faster than this on average
-const float kArrive = 4.f;                              // s: the flight time aimed for, between those two
-const float kFar = 2000.f, kFarBoost = 0.25f;           // m, and m/s in the air more for each metre past it: room enough to turn
-uintptr_t fastAt = 0;        // the APC's ammo while the mod sets its launch speed
-float launch = kLaunchMin;   // what is in there now
-float away = 0.f;            // how fast the locked target gets farther, m/s
-
-// A target coming at you needs no less than the distance asks for.
-float launchFor(float d, float leaving, bool air) {
-    return (std::min)((std::max)((d / kArrive + (std::max)(d - kFar, 0.f) * kFarBoost + (std::max)(leaving, 0.f)) / kInAir, air ? kLaunchAir : kLaunchMin), kLaunchMax);
-}
-void setLaunch(float v) {
-    if (!fastAt || v == launch) return;
-    __try {
-        volatile float& f = *reinterpret_cast<volatile float*>(fastAt + 0x78);
-        if (f == launch) f = v;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    launch = v;
-}
-void speed(uintptr_t at) {  // the ammo to take over, 0: back to the game's own speed
-    if (at == fastAt) return;
-    setLaunch(kLaunchMin);
-    fastAt = 0;
-    __try { if (at && ridgway::u32(at + 0x78) == kLaunchWas) fastAt = at; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-}
-void aim(uintptr_t target, float d, ULONGLONG now) {  // every tick, so the speed is right whenever you fire
+float away = 0.f;  // how fast the locked target gets farther, m/s
+void follow(uintptr_t target, float d, ULONGLONG now) {
     static uintptr_t was = 0;
     static float wasD = 0.f;
     static ULONGLONG wasAt = 0;
-    if (!target) { was = 0; setLaunch(kLaunchMin); return; }
     if (target != was) { was = target; wasD = d; wasAt = now; away = 0.f; }
-    else if (now - wasAt >= 250) { away = (d - wasD) * 1000.f / float(now - wasAt); wasD = d; wasAt = now; }
-    setLaunch(launchFor(d, away, aircraft(target)));
+    else if (target && now - wasAt >= 250) { away = (d - wasD) * 1000.f / float(now - wasAt); wasD = d; wasAt = now; }
 }
 void tick(uintptr_t ped, bool apc, ULONGLONG now) {
     static ULONGLONG next = 0;
-    if (!apc) speed(0);
     if (now < next || !ped || !game::ready()) return;
     next = now + 250;
     uint32_t id = 0;
     const uintptr_t at = ammoOf(ped, id);
-    if (apc && at && id == ammos[0].id) speed(at);
     for (Ammo& a : ammos) {
         if (!at || a.id != id) continue;
-        if (a.at != at) { a.at = at; put(a, a.was, kLong); dlog("flight: %08X now flies %.0f / %.0f s", id, game::read<float>(at + 0x58), game::read<float>(at + 0x60)); }
-        a.held = now;
+        if (!apc && a.at != at) { a.at = at; put(a, a.was, kLong); dlog("flight: %08X now flies %.0f / %.0f s", id, game::read<float>(at + 0x58), game::read<float>(at + 0x60)); }
+        if (a.at == at) a.held = now;
     }
 }
 
@@ -1215,7 +1121,7 @@ struct Shot {
     ULONGLONG sampleAt;
     float cruise;            // the speed to keep up, 0: the game's own flight
     ULONGLONG told;
-    float expect;            // the closing speed it should get to, 0: not known (only the APC's launch speed is ours)
+    float expect;            // the closing speed it should get to, 0: not known (the mod keeps no speed up)
 };
 Shot shots[256];
 ULONGLONG lastFired = 0;
@@ -1275,8 +1181,10 @@ float keepSpeed(uintptr_t entity, float want, float& top) {
         const uintptr_t part = game::at<uintptr_t (*)(uint32_t)>(0x4DD11E0)(ridgway::u32(entity + 0x9C));
         if (!body || !part) return -1.f;
         top = *reinterpret_cast<const volatile float*>(body + 0x64);
-        if (g_top <= 0.f) g_top = top;
-        if (top != kCeiling) raise(body);
+        if (top != kCeiling) {  // else ours already, or ViceSentry's
+            if (g_top <= 0.f) g_top = top;
+            raise(body);
+        }
         alignas(16) float v[4] = {};
         game::at<void (*)(uintptr_t, float*)>(0x4E40A00)(part, v);
         const float is = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -1288,25 +1196,6 @@ float keepSpeed(uintptr_t entity, float want, float& top) {
         }
         return is;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return -1.f; }
-}
-
-// The missile you fired first of those still flying at that target: where it is now and how fast it goes. false: none.
-bool oldest(uint32_t targetHandle, Vector3& pos, Vector3& vel) {
-    int first = -1;
-    for (int i = 0; i < 256; ++i)
-        if (shots[i].handle && shots[i].mine && targetHandle && shots[i].target == targetHandle && (first < 0 || shots[i].born < shots[first].born)) first = i;
-    if (first < 0) return false;
-    uint32_t h = 0, cap = 0;
-    uintptr_t entity = 0;
-    if (!projectile(uint32_t(first), h, entity, pos, cap) || h != shots[first].handle) return false;
-    vel = Vector3{};
-    __try {
-        const uintptr_t part = game::at<uintptr_t (*)(uint32_t)>(0x4DD11E0)(ridgway::u32(entity + 0x9C));
-        alignas(16) float v[4] = {};
-        if (part) game::at<void (*)(uintptr_t, float*)>(0x4E40A00)(part, v);
-        if (std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2])) { vel.x = v[0]; vel.y = v[1]; vel.z = v[2]; }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return true;
 }
 
 // Every frame. car: yours, target / targetHandle: the lock (null, 0: none). now leaves out the time spent paused.
@@ -1336,7 +1225,6 @@ void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t ta
             s.target = targetHandle;
             s.mine = car && dist(pos, *car) > 25.f && lastFired && now - lastFired < 3000;
             if (s.mine) {
-                if (fastAt) s.expect = (std::min)(launch * kInAir, kAirMost) - away;
                 if (targetIsAir && target) s.cruise = cruiseFor(dist(pos, *target));
                 if (s.cruise > 0.f) s.expect = s.cruise - away;
             }
@@ -1377,144 +1265,6 @@ float hitsIn(uint32_t targetHandle, const Vector3& target, ULONGLONG now) {
 }
 }  // namespace flight
 
-// The middle mouse button, with an aircraft locked: a camera of the game's own that keeps to it, zoomed in, until the button is
-// pressed again or the lock is gone. The wheel zooms in and out. Shift held: what the first missile still flying at that aircraft
-// sees, over the zoom if it is on. The usual camera turns to it too, so the turret faces it and leaving is no jump.
-namespace sight {
-const float kZoom = 5.f, kZoomLeast = 2.f, kZoomMost = 30.f;  // times
-// The game draws no view narrower than this (a 120 mm lens, seen 28/12/2026 with less asked for), about 3.6 times. Past it the camera
-// moves up the line to the aircraft instead, which makes it as large on the screen.
-const float kNarrowest = 11.4212f;                            // degrees; the tangent of half of it is 0.1
-const float kNearest = 40.f;                                  // m from the aircraft
-const float kNotch = 1.25f;                                   // times more for each notch of the wheel
-float zoom = kZoom, zoomTo = kZoom;                           // now, and what it is moving to
-const ULONGLONG kKeep = 1500;  // ms it stays on an aircraft whose lock is gone: it may only have passed behind something
-const float kD2r = 0.0174533f;
-int cam = 0;
-uintptr_t on = 0;     // the aircraft zoomed in on, 0: no zoom
-uintptr_t rideOf = 0;  // the aircraft whose missile you look from, 0: none
-Vector3 rideEye{}, rideTo{};
-ULONGLONG lockedAt = 0, lastAt = 0, rideAt = 0, rideSaid = 0;
-void drop(bool cut) {  // back to the usual camera; a cut from far away, where a move would fly over the map
-    if (!cam) return;
-    CAM::RENDER_SCRIPT_CAMS(FALSE, cut ? FALSE : TRUE, 250, TRUE, FALSE, 0);
-    CAM::DESTROY_CAM(cam, FALSE);
-    cam = 0;
-}
-void close(const char* why) {
-    if (on || rideOf) dlog("sight: off, %s", why);
-    drop(rideOf != 0);
-    on = rideOf = 0;
-}
-void show(const Vector3& eye, const Vector3& to, float fov, bool cut) {
-    const bool fresh = !cam;
-    if (fresh) cam = CAM::CREATE_CAMERA(26379945, FALSE);  // the type the game's scripts use
-    if (!cam) return;
-    CAM::SET_CAM_COORD(cam, eye, FALSE);
-    CAM::POINT_CAM_AT_COORD(cam, to);
-    CAM::SET_CAM_FOV(cam, fov);
-    if (!fresh) return;
-    CAM::SET_CAM_ACTIVE(cam, TRUE);
-    CAM::RENDER_SCRIPT_CAMS(TRUE, cut ? FALSE : TRUE, 250, TRUE, FALSE, 0);
-}
-// Turns the usual camera to a point, a part of the way each frame.
-void face(const Vector3& to) {
-    const Vector3 from = CAM::GET_GAMEPLAY_CAM_COORD(), rot = CAM::GET_GAMEPLAY_CAM_ROT(2);  // radians
-    const float x = to.x - from.x, y = to.y - from.y, z = to.z - from.z;
-    const float yaw = std::remainder(std::atan2(-x, y) - rot.z, 6.2831853f), pitch = std::atan2(z, std::hypot(x, y)) - rot.x;
-    CAM::_0x19A22EB794602C16(CAM::GET_GAMEPLAY_CAM_RELATIVE_HEADING() + yaw * 0.3f, CAM::GET_GAMEPLAY_CAM_RELATIVE_PITCH() + pitch * 0.3f);
-}
-// Notches of the wheel since the last call, up positive.
-int wheel() {
-    struct Mouse { uint32_t size; float x, y; BOOL inside; uint32_t buttons; int32_t wheel; } m{sizeof(Mouse)};  // VhMouse
-    static const auto get = reinterpret_cast<BOOL (*)(Mouse*)>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "getMouseState"));  // 0.12.0+
-    static int32_t seen = 0;
-    static bool known = false;
-    if (!get || !get(&m)) { known = false; return 0; }
-    if (!known) { known = true; seen = m.wheel; }
-    const int n = (m.wheel - seen) / 120;
-    seen += n * 120;
-    return n;
-}
-// The missile's view. false: none to show.
-const ULONGLONG kLinger = 1000;  // ms it stays where the missile ended
-const float kRideFov = 50.f;
-bool ride(uintptr_t locked, bool held, ULONGLONG now) {
-    const uintptr_t of = locked ? locked : rideOf;
-    Vector3 to{}, pos{}, vel{};
-    if (held && of && game::alive(of) && game::posOf(of, to) && flight::oldest(handleOf(of), pos, vel)) {
-        const float x = to.x - pos.x, y = to.y - pos.y, z = to.z - pos.z, d = std::sqrt(x * x + y * y + z * z);
-        const float v = std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
-        // Ahead of its nose, by what it flies until the frame is drawn too, or it would jump in and out of the picture. In the last
-        // metres the camera stays back, to see it hit.
-        const float ahead = (std::min)(v * 0.03f + 6.f, d - 30.f), k = v > 1.f ? ahead / v : 0.f;
-        rideEye = pos;
-        rideEye.x += vel.x * k; rideEye.y += vel.y * k; rideEye.z += vel.z * k;
-        rideTo = to;
-        if (!rideOf) { rideSaid = 0; dlog("ride: on, the missile %.0f m from the aircraft", d); }
-        rideOf = of;
-        rideAt = now;
-        if (g_dev && now - rideSaid >= 1000) {
-            float sx = -1.f, sy = -1.f;
-            project(to, sx, sy);
-            log("ride: %.0f m to go, %.0f m/s, the aircraft at %.3f %.3f of the screen", d, v, sx, sy);
-            rideSaid = now;
-        }
-        face(to);
-    } else if (rideOf && (!held || now - rideAt > kLinger)) {
-        dlog("ride: off, %s", held ? "no missile left" : "let go");
-        if (!on) drop(true);
-        rideOf = 0;
-    }
-    if (!rideOf) return false;
-    show(rideEye, rideTo, kRideFov, true);
-    return true;
-}
-// Every frame. locked: the aircraft locked, 0: none; missiles: in the APC with its missile turret; keys: the game has your input
-void tick(uintptr_t locked, bool missiles, bool keys, ULONGLONG now) {
-    static bool was = false;
-    const bool down = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0, press = down && !was && keys;
-    was = down;
-    const int turned = wheel();
-    if (locked || cam) PAD::DISABLE_CONTROL_ACTION(0, 0x9959A6F0, TRUE);  // INPUT_LOOK_BEHIND, the same button
-    // the wheel is the zoom's here: it must not change the weapon or the radio station
-    if (cam) for (const Hash h : {0x889A626Fu, 0x24E94299u, 0xC0D874E5u, 0x0C97BAC7u, 0xD0842EDFu, 0xF78D7337u, 0xFD0F0C2Cu, 0xCC1075A7u, 0x22E0F7E7u, 0x9785CE13u}) PAD::DISABLE_CONTROL_ACTION(0, h, TRUE);
-    Vector3 to{};
-    const char* over = nullptr;
-    if (press && on) over = "the button";
-    else if (press && locked) {
-        on = locked;
-        lastAt = now;
-        zoom = zoomTo = kZoom;
-        dlog("sight: on");
-    }
-    if (locked && locked == on) lockedAt = now;
-    if (on && !over) over = now - lockedAt > kKeep ? "the lock is gone" : !game::alive(on) || !game::posOf(on, to) ? "the aircraft is gone" : nullptr;
-    if (over) {
-        dlog("sight: off, %s", over);
-        on = 0;
-        if (!rideOf) drop(false);
-    }
-    if (turned && keys && on && !rideOf) zoomTo = (std::min)((std::max)(zoomTo * std::pow(kNotch, float(turned)), kZoomLeast), kZoomMost);
-    if (ride(locked, missiles && keys && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0, now) || !on) return;
-    face(to);
-    const Vector3 from = CAM::GET_GAMEPLAY_CAM_COORD();
-    float fov = CAM::GET_GAMEPLAY_CAM_FOV();
-    if (!(fov > 10.f && fov < 120.f)) fov = 50.f;
-    zoom += (zoomTo - zoom) * (1.f - std::exp(-float(now - lastAt) / 80.f));
-    lastAt = now;
-    const float half = std::tan(fov * 0.5f * kD2r) / zoom, halfLeast = std::tan(kNarrowest * 0.5f * kD2r);
-    const float range = dist(from, to), left = (std::min)((std::max)(range * (std::min)(half / halfLeast, 1.f), kNearest), range);
-    const float part = range > 1.f ? left / range : 1.f;  // of the way that stays between the two
-    Vector3 eye = from;
-    eye.x = to.x - (to.x - from.x) * part; eye.y = to.y - (to.y - from.y) * part; eye.z = to.z - (to.z - from.z) * part;
-    show(eye, to, 2.f * std::atan((std::max)(half, halfLeast)) / kD2r, false);
-}
-}  // namespace sight
-
-// Before a reload takes the plugin out, while the game's functions can still be called.
-void onUnload() { sight::close("unloading"); }
-
 void scriptMain() {
     g_dev = devFileHere();
     log(g_dev ? "ready " VERSION " (phk.dev found: test keys, diagnostics and hot reload on)" : "ready " VERSION);
@@ -1523,7 +1273,10 @@ void scriptMain() {
         SetEnvironmentVariableW(L"VICEREDLINE_RELOADED", nullptr);
         showNotification("ViceRedline: plugins reloaded");
     }
-    if (getGameVersion() == 1794606036u) support::join("ViceRedline", VERSION);
+    if (getGameVersion() == 1794606036u) {
+        support::join("ViceRedline", VERSION);
+        say(false);
+    }
     std::vector<Entity> around;
     Entity target{};  // the old scan's pick
     Entity gameLock{}, gameAim{};
@@ -1548,7 +1301,6 @@ void scriptMain() {
     ULONGLONG scanned = 0, said = 0;
     ULONGLONG play = 1;  // ms of play, from the game's own timer: the PC's clock goes on while the game is paused
     int timerWas = 0;
-    bool apcMissiles = false;  // in the APC with its missile turret, as of the last frame
     for (;;) {
         WAIT(0);
         support::tick();
@@ -1558,32 +1310,25 @@ void scriptMain() {
             timerWas = t;
         }
         const bool draw = drawAllowed(GetTickCount64());
-        sight::tick(picked && game::alive(picked) && aircraft(picked) ? picked : 0, apcMissiles, draw, GetTickCount64());
         if (g_dev) {
             hotReloadTick();
-            static bool lazerKey = false, apcKey = false, dumpKey = false;
+            static bool lazerKey = false, dumpKey = false;
             const bool dumpDown = (GetAsyncKeyState(VK_DIVIDE) & 0x8000) != 0;
             if (dumpDown && !dumpKey) dumpVehicle("numpad /");
             dumpKey = dumpDown;
-            const bool lazerDown = (GetAsyncKeyState(VK_SUBTRACT) & 0x8000) != 0, apcDown = (GetAsyncKeyState(VK_MULTIPLY) & 0x8000) != 0;
+            const bool lazerDown = (GetAsyncKeyState(VK_SUBTRACT) & 0x8000) != 0;
             if (lazerDown && !lazerKey) {
                 if (GetAsyncKeyState(VK_CONTROL) & 0x8000) spawnForTest("lazer", kLazerModel, 400.f, 0.f, 80.f, 0);
                 else spawnForTest("ridgway", kRidgwayModel, 0.5f, 8.f, 0.f, 0);  // comes with its weapon, no preset needed
             }
-            if (apcDown && !apcKey) { picked = 0; handTargetToGame(0); spawnArmedApc(); }
             lazerKey = lazerDown;
-            apcKey = apcDown;
         }
         const ULONGLONG now = GetTickCount64();
         const Ped me = PLAYER::PLAYER_PED_ID();
         if (!ENTITY::DOES_ENTITY_EXIST(me) || !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) {
-            sight::close("on foot");
-            apcMissiles = false;
             ridgway::restore();
-            flight::speed(0);
             flight::restore(flight::kLongMs, now);
             flight::watch(play, nullptr, nullptr, 0, false);
-            g_modeKey = false;  // on foot the key does nothing, now or later
             picked = 0;
             handTargetToGame(0);
             continue;
@@ -1592,8 +1337,7 @@ void scriptMain() {
         if (!ENTITY::DOES_ENTITY_EXIST(car) || !game::ready()) continue;
         const uint32_t weapon = vehicleWeapon(me);
         ridgway::tick(weapon, game::pointerOf(me));
-        apcMissiles = modelOf(car) == kApcModel && weapon == kApcMissiles;
-        flight::tick(game::pointerOf(me), apcMissiles, now);
+        flight::tick(game::pointerOf(me), modelOf(car) == kApcModel, now);
         flight::restore(flight::kLongMs, now);
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
         {
@@ -1606,7 +1350,14 @@ void scriptMain() {
         const float tanHalf = std::tan(fov * 0.5f * 0.0174533f);
         const uint64_t carModel = modelOf(car);
         const bool inApc = carModel == kApcModel || carModel == kRidgwayModel;  // short-range turret vehicles
-        const float reach = inApc ? kAirRange : kRange;
+        const bool antiAir = carModel == kRidgwayModel;
+        const float reach = antiAir ? kAirRange : kRange;
+        const bool airLeft = carModel == kApcModel && sentry();  // aircraft are ViceSentry's there
+        if (g_dev) {
+            static bool was = false;
+            if (airLeft != was) log(airLeft ? "in the APC, aircraft are left to ViceSentry" : "no longer in an APC with ViceSentry");
+            was = airLeft;
+        }
         if (g_dev && now - said >= 3000) {
             said = now;
             log("vehicle %016llX weapon %08X in the air %d, pool %d, vehicles walked %d, locked %d at %.0f m, wanted %d, "
@@ -1632,20 +1383,12 @@ void scriptMain() {
             logGameTarget("aim", true, gameAim, at);
         }
         pollProbes(now);
-        const bool modeKey = g_modeKey;
-        g_modeKey = false;
         if (!locksFrom(carModel, weapon)) {
-            if (picked) dlog("drop: weapon %08X does not lock", weapon);
-            if (weapon) sight::close("another weapon");  // 0: only for a moment, or no weapon: the lock's own time covers it
+            if (picked && airLeft && weapon == kApcMissiles) dlog("drop: ViceSentry takes the lock");
+            else if (picked) dlog("drop: weapon %08X does not lock", weapon);
             picked = 0;
             handTargetToGame(0);
             continue;
-        }
-        if (modeKey) {
-            g_mode = (g_mode + 1) % kModes;
-            const char* const names[kModes] = {"Lock-on: aircraft and ground", "Lock-on: aircraft only", "Lock-on: ground only"};
-            showNotification(names[g_mode]);
-            dlog("%s", names[g_mode]);
         }
         if (now - scanned >= kScanEvery) {
             scanned = now;
@@ -1686,12 +1429,12 @@ void scriptMain() {
                 else if (aimed) dlog("game candidate: off screen or unreadable");
             }
             const auto consider = [&](uintptr_t ptr, const Vector3& pos, bool moving, const Entity& e, float closing) {
-                if (!modeTakes(aircraft(ptr))) return;
+                if (airLeft && aircraft(ptr)) return;
                 Spot sp;
                 const float d = dist(pos, at);
                 const float leave = inApc && d < kHoldNear ? kLeaveNear : kLeave;
                 if (!spotOf(pos, at, sp, reach) || sp.cheb > (ptr == aimed ? kCandidateEnter : ptr == was ? leave : kEnter)) return;
-                if (inApc && d > (ptr == was ? kApcLeave : kApcRange) && !aircraft(ptr)) return;  // spotOf already stops at reach
+                if (inApc && d > (ptr == was ? kApcLeave : kApcRange) && !(antiAir && aircraft(ptr))) return;  // spotOf already stops at reach
                 const float size = (std::max)(kBodyRadius / ((std::max)(d, 1.f) * tanHalf), kMinSize);
                 float score = sp.off / size + kNearWeight * (std::min)(d, kRange) / kRange;
                 if (inApc && closing > 0.f) score *= 1.f - kApproachBonus * (std::min)(closing / kApproachFull, 1.f);  // a threat
@@ -1784,12 +1527,12 @@ void scriptMain() {
                                            : ENTITY::DOES_ENTITY_EXIST(target) && (pos = ENTITY::GET_ENTITY_COORDS(target, TRUE), true);
             Spot sp{};
             if (!here || healthOf(picked) < kMinHealth) { dlog("drop: lock wrecked or gone"); picked = 0; }
-            else if (!modeTakes(aircraft(picked))) picked = 0;  // the mode has just changed
+            else if (airLeft && aircraft(picked)) picked = 0;  // ViceSentry has just been loaded
             else if (!spotOf(pos, at, sp, reach) || sp.cheb > kLeave) { dlog("drop: lock left the view"); picked = 0; }
-            else if (inApc && dist(pos, at) > kApcLeave && !aircraft(picked)) { dlog("drop: too far for this vehicle"); picked = 0; }
+            else if (inApc && dist(pos, at) > kApcLeave && !(antiAir && aircraft(picked))) { dlog("drop: too far for this vehicle"); picked = 0; }
             else {
                 targetDist = pickedAt = dist(pos, at);
-                if (aircraft(picked)) {
+                if (aircraft(picked) && carModel != kApcModel) {
                     const float hit = flight::hitsIn(handleOf(picked), pos, play);
                     readout(picked, pos, pickedAt, hit, draw, play);
                     static ULONGLONG told = 0;
@@ -1797,18 +1540,21 @@ void scriptMain() {
                 }
             }
         }
-        flight::aim(picked, pickedAt, now);
-        handTargetToGame(picked);
+        flight::follow(picked, pickedAt, now);
+        const bool held = handTargetToGame(picked);
         {  // red (locked): the game's locked tone, once per lock
             static int lastState = 3;
-            const int st = picked ? reticleState() : 3;
+            static bool heldWas = false;
+            const int st = held ? reticleState() : 3;
+            if (held && !heldWas) lastState = st;  // it may still be about the other mod's lock
+            heldWas = held;
             if (st == 2 && lastState != 2) lockedSound(game::pointerOf(me));
             lastState = st;
         }
 
         const bool shooting = PED::IS_PED_SHOOTING(me) != FALSE;
-        if (shooting && !fireWas) dlog("fire: weapon %08X, mod target %d at %.0f m, health %.0f, reticle state %d, launch speed %.0f m/s", weapon,
-                                      picked != 0, pickedAt, picked ? healthOf(picked) : 0.f, reticleState(), flight::fastAt ? flight::launch : -1.f);
+        if (shooting && !fireWas) dlog("fire: weapon %08X, mod target %d at %.0f m, health %.0f, reticle state %d", weapon,
+                                      picked != 0, pickedAt, picked ? healthOf(picked) : 0.f, reticleState());
         fireWas = shooting;
         if (shooting) flight::lastFired = play;
     }
@@ -1821,19 +1567,15 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
         DisableThreadLibraryCalls(module);
         g_self = module;
         scriptRegister(module, scriptMain);
-        keyboardHandlerRegister(onKey);
-        if (const auto onUnloading = reinterpret_cast<void (*)(HMODULE, void (*)())>(
-                GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "unloadHandlerRegister"))) onUnloading(module, onUnload);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (!exiting) {  // unloaded with the game running: the next copy expects the game's own data and code
+            SetEnvironmentVariableW(L"VICEREDLINE", nullptr);
             pause::release();
             ridgway::restore();
-            flight::speed(0);
             flight::restore(0, GetTickCount64());
             flight::lowerAll();
             game::holdKeep(false);
         }
-        keyboardHandlerUnregister(onKey);
         scriptUnregister(module);
     }
     return TRUE;
