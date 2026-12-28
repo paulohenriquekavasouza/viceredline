@@ -1302,7 +1302,11 @@ float hitsIn(uint32_t targetHandle, const Vector3& target, ULONGLONG now) {
 // The middle mouse button, with an aircraft locked: a camera of the game's own that keeps to it, zoomed in, until the button is
 // pressed again or the lock is gone. The wheel zooms in and out. The usual camera turns to it too, so the turret faces it and leaving is no jump.
 namespace sight {
-const float kZoom = 5.f, kZoomLeast = 2.f, kZoomMost = 30.f;  // times; the game's cameras go down to 1 degree
+const float kZoom = 5.f, kZoomLeast = 2.f, kZoomMost = 30.f;  // times
+// The game draws no view narrower than this (a 120 mm lens, seen 28/12/2026 with less asked for), about 3.6 times. Past it the camera
+// moves up the line to the aircraft instead, which makes it as large on the screen.
+const float kNarrowest = 11.4212f;                            // degrees; the tangent of half of it is 0.1
+const float kNearest = 40.f;                                  // m from the aircraft
 const float kNotch = 1.25f;                                   // times more for each notch of the wheel
 float zoom = kZoom, zoomTo = kZoom;                           // now, and what it is moving to
 const ULONGLONG kKeep = 1500;  // ms it stays on an aircraft whose lock is gone: it may only have passed behind something
@@ -1364,18 +1368,23 @@ void tick(uintptr_t locked, bool keys, ULONGLONG now) {
     for (const Hash h : {0x889A626Fu, 0x24E94299u, 0xC0D874E5u, 0x0C97BAC7u, 0xD0842EDFu, 0xF78D7337u, 0xFD0F0C2Cu, 0xCC1075A7u, 0x22E0F7E7u, 0x9785CE13u}) PAD::DISABLE_CONTROL_ACTION(0, h, TRUE);
     if (turned && keys) {
         zoomTo = (std::min)((std::max)(zoomTo * std::pow(kNotch, float(turned)), kZoomLeast), kZoomMost);
-        dlog("sight: zoom %.1f times", zoomTo);
+        dlog("sight: zoom %.1f times (camera was %.0f m from it)", zoomTo, dist(CAM::GET_FINAL_RENDERED_CAM_COORD(), to));
     }
     zoom += (zoomTo - zoom) * (1.f - std::exp(-float(now - lastAt) / 80.f));
     lastAt = now;
-    const float zoomed = 2.f * std::atan(std::tan(fov * 0.5f * kD2r) / zoom) / kD2r;
-    CAM::SET_CAM_COORD(cam, from, FALSE);
+    const float half = std::tan(fov * 0.5f * kD2r) / zoom, halfLeast = std::tan(kNarrowest * 0.5f * kD2r);
+    const float zoomed = 2.f * std::atan((std::max)(half, halfLeast)) / kD2r;
+    const float range = dist(from, to), left = (std::min)((std::max)(range * (std::min)(half / halfLeast, 1.f), kNearest), range);
+    const float part = range > 1.f ? left / range : 1.f;  // of the way that stays between the two
+    Vector3 eye = from;
+    eye.x = to.x - x * part; eye.y = to.y - y * part; eye.z = to.z - z * part;
+    CAM::SET_CAM_COORD(cam, eye, FALSE);
     CAM::POINT_CAM_AT_COORD(cam, to);
     CAM::SET_CAM_FOV(cam, zoomed);
     if (openedAt == now) {
         CAM::SET_CAM_ACTIVE(cam, TRUE);
         CAM::RENDER_SCRIPT_CAMS(TRUE, TRUE, 250, TRUE, FALSE, 0);
-        dlog("sight: on, %.0f m, view %.1f to %.1f degrees", dist(from, to), fov, zoomed);
+        dlog("sight: on, %.0f m, view %.1f to %.1f degrees, camera %.0f m from it", range, fov, zoomed, left);
     } else if (!told && now - openedAt > 1000) {
         told = true;
         float sx = -1.f, sy = -1.f;
