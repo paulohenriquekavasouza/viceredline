@@ -1180,14 +1180,36 @@ bool projectile(uint32_t i, uint32_t& handle, uintptr_t& entity, Vector3& pos, u
 }
 // Past kVeryFar the launch speed is not enough: a missile slows down on the way (610 m/s on average over 7 s, 350 over 34 s,
 // 28/12/2026) and whatever sets its speed is held to the top speed of its physics object (0x1401E49D0). So for those the mod raises
-// that top speed, as SET_ENTITY_MAX_SPEED does (0x142751180), and keeps the speed up as SET_ENTITY_VELOCITY does (0x1401E3B80 on the
-// part 0x144DD11E0 finds, as the launch itself). Only how fast it goes: where it heads stays with the game's own homing.
+// that top speed and keeps the speed up as SET_ENTITY_VELOCITY does (0x1401E3B80 on the part 0x144DD11E0 finds, as the launch
+// itself). The top speed is written where the object's own setter writes it (0x14069E140): through SET_ENTITY_MAX_SPEED's code
+// (0x142751180) it stayed at 500. Only how fast it goes: where it heads stays with the game's own homing.
 const float kVeryFar = 5000.f, kFarGrow = 2500.f;     // m: from there the speed grows e times every kFarGrow
 const float kCruise = 600.f, kCruiseMost = 2000.f;    // m/s: at kVeryFar, and the most (about 8 km)
 float cruiseFor(float d) { return d <= kVeryFar ? 0.f : (std::min)(kCruise * std::exp((d - kVeryFar) / kFarGrow), kCruiseMost); }
+const float kCeiling = 2200.f;                        // m/s: the top speed while one of those flies
 float g_top = 0.f;  // the top speed the game gave the missiles, 0: not seen yet
+uintptr_t raised[32];  // the objects given kCeiling; missiles may share one
+void raise(uintptr_t body) {
+    if (*reinterpret_cast<const uintptr_t*>(*reinterpret_cast<const uintptr_t*>(body) + 0x90) != game::base + 0x69E140) return;
+    for (uintptr_t& b : raised) {
+        if (b && b != body) continue;
+        b = body;
+        *reinterpret_cast<volatile float*>(body + 0x64) = kCeiling;
+        return;
+    }
+}
+void lowerAll() {  // an object may be gone by now: only what still holds our value is written
+    for (uintptr_t& b : raised) {
+        if (!b) continue;
+        __try {
+            volatile float& f = *reinterpret_cast<volatile float*>(b + 0x64);
+            if (f == kCeiling && *reinterpret_cast<const uintptr_t*>(*reinterpret_cast<const uintptr_t*>(b) + 0x90) == game::base + 0x69E140) f = g_top;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        b = 0;
+    }
+}
 
-// want 0: only back to the game's own top speed. Returns the speed it had, < 0: unreadable.
+// Returns the speed it had, < 0: unreadable. top: the top speed it had before this.
 float keepSpeed(uintptr_t entity, float want, float& top) {
     __try {
         const uintptr_t inst = ridgway::ptr(entity + 0x38), body = inst ? ridgway::ptr(inst + 8) : 0;
@@ -1195,18 +1217,13 @@ float keepSpeed(uintptr_t entity, float want, float& top) {
         if (!body || !part) return -1.f;
         top = *reinterpret_cast<const volatile float*>(body + 0x64);
         if (g_top <= 0.f) g_top = top;
-        const float ceiling = want > 0.f ? (std::max)(kCruiseMost * 1.1f, g_top) : g_top;
-        if (std::fabs(top - ceiling) > 1.f) {
-            if (want <= 0.f && top < ceiling) return -1.f;
-            game::at<void (*)(uintptr_t, uintptr_t, float)>(0x2751180)(ridgway::ptr(entity + 0x20), inst, ceiling);
-        } else if (want <= 0.f) return -1.f;
+        if (top != kCeiling) raise(body);
         alignas(16) float v[4] = {};
         game::at<void (*)(uintptr_t, float*)>(0x4E40A00)(part, v);
         const float is = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (!(is > 20.f && is < 10000.f)) return -1.f;
-        const float to = want > 0.f ? want : (std::min)(is, g_top);
-        if (std::fabs(is - to) > to * 0.03f) {
-            for (int i = 0; i < 3; ++i) v[i] *= to / is;
+        if (std::fabs(is - want) > want * 0.03f) {
+            for (int i = 0; i < 3; ++i) v[i] *= want / is;
             v[3] = 0.f;
             game::at<void (*)(uintptr_t, float*)>(0x1E3B80)(part, v);
         }
@@ -1218,6 +1235,7 @@ float keepSpeed(uintptr_t entity, float want, float& top) {
 void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t targetHandle, bool targetIsAir) {
     if (!game::ready()) return;
     uint32_t cap = 256;
+    bool cruising = false;
     for (uint32_t i = 0; i < 256; ++i) {
         uint32_t h = 0;
         uintptr_t entity = 0;
@@ -1243,11 +1261,10 @@ void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t ta
                 if (fastAt) s.expect = (std::min)(launch * kInAir, kAirMost) - away;
                 if (targetIsAir && target) s.cruise = cruiseFor(dist(pos, *target));
                 if (s.cruise > 0.f) s.expect = s.cruise - away;
-                float top = 0.f;
-                if (s.cruise <= 0.f && g_top > 0.f) keepSpeed(entity, 0.f, top);  // a far one may have left the top speed raised
             }
         }
         if (s.cruise > 0.f) {
+            cruising = true;
             const bool same = target && targetHandle && s.target == targetHandle;
             const float left = same ? dist(pos, *target) : s.sampleD;
             // slower again in the last stretch, to be able to turn into it
@@ -1265,6 +1282,7 @@ void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t ta
             s.sampleD = d; s.sampleAt = now;
         }
     }
+    if (!cruising) lowerAll();
 }
 // Seconds until the first missile you fired at the locked target reaches it, < 0: none on its way. One that went past it no longer
 // closes in and leaves the place to the next.
@@ -1280,6 +1298,95 @@ float hitsIn(uint32_t targetHandle, const Vector3& target, ULONGLONG now) {
     return first ? dist(first->last, target) / speed : -1.f;
 }
 }  // namespace flight
+
+// The middle mouse button, with an aircraft locked: a camera of the game's own that keeps to it, zoomed in, until the button is
+// pressed again or the lock is gone. The wheel zooms in and out. The usual camera turns to it too, so the turret faces it and leaving is no jump.
+namespace sight {
+const float kZoom = 5.f, kZoomLeast = 2.f, kZoomMost = 30.f;  // times; the game's cameras go down to 1 degree
+const float kNotch = 1.25f;                                   // times more for each notch of the wheel
+float zoom = kZoom, zoomTo = kZoom;                           // now, and what it is moving to
+const ULONGLONG kKeep = 1500;  // ms it stays on an aircraft whose lock is gone: it may only have passed behind something
+const float kD2r = 0.0174533f;
+int cam = 0;
+uintptr_t on = 0;
+ULONGLONG lockedAt = 0, openedAt = 0, lastAt = 0;
+float finalWas = 0.f;
+bool told = false;
+void close(const char* why) {
+    if (!cam) return;
+    CAM::RENDER_SCRIPT_CAMS(FALSE, TRUE, 250, TRUE, FALSE, 0);
+    CAM::DESTROY_CAM(cam, FALSE);
+    cam = 0;
+    on = 0;
+    dlog("sight: off, %s", why);
+}
+// Notches of the wheel since the last call, up positive.
+int wheel() {
+    struct Mouse { uint32_t size; float x, y; BOOL inside; uint32_t buttons; int32_t wheel; } m{sizeof(Mouse)};  // VhMouse
+    static const auto get = reinterpret_cast<BOOL (*)(Mouse*)>(GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "getMouseState"));  // 0.12.0+
+    static int32_t seen = 0;
+    static bool known = false;
+    if (!get || !get(&m)) { known = false; return 0; }
+    if (!known) { known = true; seen = m.wheel; }
+    const int n = (m.wheel - seen) / 120;
+    seen += n * 120;
+    return n;
+}
+// Every frame. locked: the aircraft locked, 0: none; keys: the game has your input
+void tick(uintptr_t locked, bool keys, ULONGLONG now) {
+    static bool was = false;
+    const bool down = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0, press = down && !was && keys;
+    was = down;
+    const int turned = wheel();
+    if (locked || cam) PAD::DISABLE_CONTROL_ACTION(0, 0x9959A6F0, TRUE);  // INPUT_LOOK_BEHIND, the same button
+    if (cam && press) { close("the button"); return; }
+    Vector3 to{};
+    if (!cam) {
+        if (!press || !locked || !game::posOf(locked, to)) return;
+        cam = CAM::CREATE_CAMERA(26379945, FALSE);  // the type the game's scripts use
+        if (!cam) { dlog("sight: no camera"); return; }
+        on = locked;
+        openedAt = lastAt = now;
+        told = false;
+        zoom = zoomTo = kZoom;
+        finalWas = CAM::GET_FINAL_RENDERED_CAM_FOV();
+    }
+    if (locked == on) lockedAt = now;
+    if (now - lockedAt > kKeep) { close("the lock is gone"); return; }
+    if (!game::alive(on) || !game::posOf(on, to)) { close("the aircraft is gone"); return; }
+    const Vector3 from = CAM::GET_GAMEPLAY_CAM_COORD(), rot = CAM::GET_GAMEPLAY_CAM_ROT(2);  // radians
+    const float x = to.x - from.x, y = to.y - from.y, z = to.z - from.z;
+    const float yaw = std::remainder(std::atan2(-x, y) - rot.z, 6.2831853f), pitch = std::atan2(z, std::hypot(x, y)) - rot.x;
+    CAM::_0x19A22EB794602C16(CAM::GET_GAMEPLAY_CAM_RELATIVE_HEADING() + yaw * 0.3f, CAM::GET_GAMEPLAY_CAM_RELATIVE_PITCH() + pitch * 0.3f);
+    float fov = CAM::GET_GAMEPLAY_CAM_FOV();
+    if (!(fov > 10.f && fov < 120.f)) fov = 50.f;
+    // the wheel is the zoom's here: it must not change the weapon or the radio station
+    for (const Hash h : {0x889A626Fu, 0x24E94299u, 0xC0D874E5u, 0x0C97BAC7u, 0xD0842EDFu, 0xF78D7337u, 0xFD0F0C2Cu, 0xCC1075A7u, 0x22E0F7E7u, 0x9785CE13u}) PAD::DISABLE_CONTROL_ACTION(0, h, TRUE);
+    if (turned && keys) {
+        zoomTo = (std::min)((std::max)(zoomTo * std::pow(kNotch, float(turned)), kZoomLeast), kZoomMost);
+        dlog("sight: zoom %.1f times", zoomTo);
+    }
+    zoom += (zoomTo - zoom) * (1.f - std::exp(-float(now - lastAt) / 80.f));
+    lastAt = now;
+    const float zoomed = 2.f * std::atan(std::tan(fov * 0.5f * kD2r) / zoom) / kD2r;
+    CAM::SET_CAM_COORD(cam, from, FALSE);
+    CAM::POINT_CAM_AT_COORD(cam, to);
+    CAM::SET_CAM_FOV(cam, zoomed);
+    if (openedAt == now) {
+        CAM::SET_CAM_ACTIVE(cam, TRUE);
+        CAM::RENDER_SCRIPT_CAMS(TRUE, TRUE, 250, TRUE, FALSE, 0);
+        dlog("sight: on, %.0f m, view %.1f to %.1f degrees", dist(from, to), fov, zoomed);
+    } else if (!told && now - openedAt > 1000) {
+        told = true;
+        float sx = -1.f, sy = -1.f;
+        project(to, sx, sy);
+        dlog("sight: after 1 s the view is %.1f degrees (%.1f before), the aircraft at %.3f %.3f of the screen, the usual camera %.3f %.3f rad off", CAM::GET_FINAL_RENDERED_CAM_FOV(), finalWas, sx, sy, yaw, pitch);
+    }
+}
+}  // namespace sight
+
+// Before a reload takes the plugin out, while the game's functions can still be called.
+void onUnload() { sight::close("unloading"); }
 
 void scriptMain() {
     g_dev = devFileHere();
@@ -1323,6 +1430,7 @@ void scriptMain() {
             timerWas = t;
         }
         const bool draw = drawAllowed(GetTickCount64());
+        sight::tick(picked && game::alive(picked) && aircraft(picked) ? picked : 0, draw, GetTickCount64());
         if (g_dev) {
             hotReloadTick();
             static bool lazerKey = false, apcKey = false, dumpKey = false;
@@ -1341,6 +1449,7 @@ void scriptMain() {
         const ULONGLONG now = GetTickCount64();
         const Ped me = PLAYER::PLAYER_PED_ID();
         if (!ENTITY::DOES_ENTITY_EXIST(me) || !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) {
+            sight::close("on foot");
             ridgway::restore();
             flight::speed(0);
             flight::restore(flight::kLongMs, now);
@@ -1577,11 +1686,14 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
         g_self = module;
         scriptRegister(module, scriptMain);
         keyboardHandlerRegister(onKey);
+        if (const auto onUnloading = reinterpret_cast<void (*)(HMODULE, void (*)())>(
+                GetProcAddress(GetModuleHandleW(L"ViceHook.dll"), "unloadHandlerRegister"))) onUnloading(module, onUnload);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (!exiting) {  // unloaded with the game running: the next copy expects the game's own data and code
             ridgway::restore();
             flight::speed(0);
             flight::restore(0, GetTickCount64());
+            flight::lowerAll();
             game::holdKeep(false);
         }
         keyboardHandlerUnregister(onKey);
