@@ -37,7 +37,11 @@ const float kApcLeave = 300.f;    // m
 const float kAirRange = 8000.f;  // m: both against aircraft, as anti-air vehicles (a missile was seen flying 10 km)
 // The only vehicles the mod locks from. The game shows its reticle for any vehicle weapon once it has a target, so without
 // this the Pumper's (firetruk2) water cannon locked too.
-bool locksFrom(uint64_t model) { return model == kLazerModel || model == kApcModel || model == kRidgwayModel; }
+// The APC has other weapons too: there everything is for its missile turret alone.
+const uint32_t kApcMissiles = 0x153CA05Fu;
+bool locksFrom(uint64_t model, uint32_t weapon) {
+    return model == kApcModel ? weapon == kApcMissiles : model == kLazerModel || model == kRidgwayModel;
+}
 // Smarter turret vehicles (APC, Ridgway): a vehicle driving at you is a threat and ranks up to kApproachBonus better (full
 // bonus at kApproachFull m/s of closing speed), and a lock within kHoldNear m stays until it is past kLeaveNear of the screen (the
 // turret swings fast up close, so the normal kLeave dropped near locks that were still in front of you).
@@ -861,13 +865,13 @@ bool armed(const char* step, uint32_t preset) {
     uint32_t w = 0;
     for (int waited = 0; waited < 2000 && !(w = vehicleWeapon(me)); waited += 100) WAIT(100);
     BOOL set = FALSE;
-    if (w != 0x153CA05Fu) {
-        set = WEAPON::SET_CURRENT_PED_VEHICLE_WEAPON(me, Hash(0x153CA05Fu));
+    if (w != kApcMissiles) {
+        set = WEAPON::SET_CURRENT_PED_VEHICLE_WEAPON(me, Hash(kApcMissiles));
         WAIT(300);
     }
     const uint32_t now = vehicleWeapon(me);
     log("apc try %08X, %s: weapon %08X, asked for the missiles: %d, weapon now %08X, index %d", preset, step, w, set, now, weaponIndex(game::pointerOf(me)));
-    return now == 0x153CA05Fu;
+    return now == kApcMissiles;
 }
 void spawnArmedApc() {
     const Ped me = PLAYER::PLAYER_PED_ID();
@@ -1231,6 +1235,25 @@ float keepSpeed(uintptr_t entity, float want, float& top) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return -1.f; }
 }
 
+// The missile you fired first of those still flying at that target: where it is now and how fast it goes. false: none.
+bool oldest(uint32_t targetHandle, Vector3& pos, Vector3& vel) {
+    int first = -1;
+    for (int i = 0; i < 256; ++i)
+        if (shots[i].handle && shots[i].mine && targetHandle && shots[i].target == targetHandle && (first < 0 || shots[i].born < shots[first].born)) first = i;
+    if (first < 0) return false;
+    uint32_t h = 0, cap = 0;
+    uintptr_t entity = 0;
+    if (!projectile(uint32_t(first), h, entity, pos, cap) || h != shots[first].handle) return false;
+    vel = Vector3{};
+    __try {
+        const uintptr_t part = game::at<uintptr_t (*)(uint32_t)>(0x4DD11E0)(ridgway::u32(entity + 0x9C));
+        alignas(16) float v[4] = {};
+        if (part) game::at<void (*)(uintptr_t, float*)>(0x4E40A00)(part, v);
+        if (std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2])) { vel.x = v[0]; vel.y = v[1]; vel.z = v[2]; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return true;
+}
+
 // Every frame. car: yours, target / targetHandle: the lock (null, 0: none). now leaves out the time spent paused.
 void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t targetHandle, bool targetIsAir) {
     if (!game::ready()) return;
@@ -1300,7 +1323,8 @@ float hitsIn(uint32_t targetHandle, const Vector3& target, ULONGLONG now) {
 }  // namespace flight
 
 // The middle mouse button, with an aircraft locked: a camera of the game's own that keeps to it, zoomed in, until the button is
-// pressed again or the lock is gone. The wheel zooms in and out. The usual camera turns to it too, so the turret faces it and leaving is no jump.
+// pressed again or the lock is gone. The wheel zooms in and out. Shift held: what the first missile still flying at that aircraft
+// sees, over the zoom if it is on. The usual camera turns to it too, so the turret faces it and leaving is no jump.
 namespace sight {
 const float kZoom = 5.f, kZoomLeast = 2.f, kZoomMost = 30.f;  // times
 // The game draws no view narrower than this (a 120 mm lens, seen 28/12/2026 with less asked for), about 3.6 times. Past it the camera
@@ -1312,17 +1336,38 @@ float zoom = kZoom, zoomTo = kZoom;                           // now, and what i
 const ULONGLONG kKeep = 1500;  // ms it stays on an aircraft whose lock is gone: it may only have passed behind something
 const float kD2r = 0.0174533f;
 int cam = 0;
-uintptr_t on = 0;
-ULONGLONG lockedAt = 0, openedAt = 0, lastAt = 0;
-float finalWas = 0.f;
-bool told = false;
-void close(const char* why) {
+uintptr_t on = 0;     // the aircraft zoomed in on, 0: no zoom
+uintptr_t rideOf = 0;  // the aircraft whose missile you look from, 0: none
+Vector3 rideEye{}, rideTo{};
+ULONGLONG lockedAt = 0, lastAt = 0, rideAt = 0, rideSaid = 0;
+void drop(bool cut) {  // back to the usual camera; a cut from far away, where a move would fly over the map
     if (!cam) return;
-    CAM::RENDER_SCRIPT_CAMS(FALSE, TRUE, 250, TRUE, FALSE, 0);
+    CAM::RENDER_SCRIPT_CAMS(FALSE, cut ? FALSE : TRUE, 250, TRUE, FALSE, 0);
     CAM::DESTROY_CAM(cam, FALSE);
     cam = 0;
-    on = 0;
-    dlog("sight: off, %s", why);
+}
+void close(const char* why) {
+    if (on || rideOf) dlog("sight: off, %s", why);
+    drop(rideOf != 0);
+    on = rideOf = 0;
+}
+void show(const Vector3& eye, const Vector3& to, float fov, bool cut) {
+    const bool fresh = !cam;
+    if (fresh) cam = CAM::CREATE_CAMERA(26379945, FALSE);  // the type the game's scripts use
+    if (!cam) return;
+    CAM::SET_CAM_COORD(cam, eye, FALSE);
+    CAM::POINT_CAM_AT_COORD(cam, to);
+    CAM::SET_CAM_FOV(cam, fov);
+    if (!fresh) return;
+    CAM::SET_CAM_ACTIVE(cam, TRUE);
+    CAM::RENDER_SCRIPT_CAMS(TRUE, cut ? FALSE : TRUE, 250, TRUE, FALSE, 0);
+}
+// Turns the usual camera to a point, a part of the way each frame.
+void face(const Vector3& to) {
+    const Vector3 from = CAM::GET_GAMEPLAY_CAM_COORD(), rot = CAM::GET_GAMEPLAY_CAM_ROT(2);  // radians
+    const float x = to.x - from.x, y = to.y - from.y, z = to.z - from.z;
+    const float yaw = std::remainder(std::atan2(-x, y) - rot.z, 6.2831853f), pitch = std::atan2(z, std::hypot(x, y)) - rot.x;
+    CAM::_0x19A22EB794602C16(CAM::GET_GAMEPLAY_CAM_RELATIVE_HEADING() + yaw * 0.3f, CAM::GET_GAMEPLAY_CAM_RELATIVE_PITCH() + pitch * 0.3f);
 }
 // Notches of the wheel since the last call, up positive.
 int wheel() {
@@ -1336,61 +1381,79 @@ int wheel() {
     seen += n * 120;
     return n;
 }
-// Every frame. locked: the aircraft locked, 0: none; keys: the game has your input
-void tick(uintptr_t locked, bool keys, ULONGLONG now) {
+// The missile's view. false: none to show.
+const ULONGLONG kLinger = 1000;  // ms it stays where the missile ended
+const float kRideFov = 50.f;
+bool ride(uintptr_t locked, bool held, ULONGLONG now) {
+    const uintptr_t of = locked ? locked : rideOf;
+    Vector3 to{}, pos{}, vel{};
+    if (held && of && game::alive(of) && game::posOf(of, to) && flight::oldest(handleOf(of), pos, vel)) {
+        const float x = to.x - pos.x, y = to.y - pos.y, z = to.z - pos.z, d = std::sqrt(x * x + y * y + z * z);
+        const float v = std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
+        // Ahead of its nose, by what it flies until the frame is drawn too, or it would jump in and out of the picture. In the last
+        // metres the camera stays back, to see it hit.
+        const float ahead = (std::min)(v * 0.03f + 6.f, d - 30.f), k = v > 1.f ? ahead / v : 0.f;
+        rideEye = pos;
+        rideEye.x += vel.x * k; rideEye.y += vel.y * k; rideEye.z += vel.z * k;
+        rideTo = to;
+        if (!rideOf) { rideSaid = 0; dlog("ride: on, the missile %.0f m from the aircraft", d); }
+        rideOf = of;
+        rideAt = now;
+        if (g_dev && now - rideSaid >= 1000) {
+            float sx = -1.f, sy = -1.f;
+            project(to, sx, sy);
+            log("ride: %.0f m to go, %.0f m/s, the aircraft at %.3f %.3f of the screen", d, v, sx, sy);
+            rideSaid = now;
+        }
+        face(to);
+    } else if (rideOf && (!held || now - rideAt > kLinger)) {
+        dlog("ride: off, %s", held ? "no missile left" : "let go");
+        if (!on) drop(true);
+        rideOf = 0;
+    }
+    if (!rideOf) return false;
+    show(rideEye, rideTo, kRideFov, true);
+    return true;
+}
+// Every frame. locked: the aircraft locked, 0: none; missiles: in the APC with its missile turret; keys: the game has your input
+void tick(uintptr_t locked, bool missiles, bool keys, ULONGLONG now) {
     static bool was = false;
     const bool down = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0, press = down && !was && keys;
     was = down;
     const int turned = wheel();
     if (locked || cam) PAD::DISABLE_CONTROL_ACTION(0, 0x9959A6F0, TRUE);  // INPUT_LOOK_BEHIND, the same button
-    if (cam && press) { close("the button"); return; }
+    // the wheel is the zoom's here: it must not change the weapon or the radio station
+    if (cam) for (const Hash h : {0x889A626Fu, 0x24E94299u, 0xC0D874E5u, 0x0C97BAC7u, 0xD0842EDFu, 0xF78D7337u, 0xFD0F0C2Cu, 0xCC1075A7u, 0x22E0F7E7u, 0x9785CE13u}) PAD::DISABLE_CONTROL_ACTION(0, h, TRUE);
     Vector3 to{};
-    if (!cam) {
-        if (!press || !locked || !game::posOf(locked, to)) return;
-        cam = CAM::CREATE_CAMERA(26379945, FALSE);  // the type the game's scripts use
-        if (!cam) { dlog("sight: no camera"); return; }
+    const char* over = nullptr;
+    if (press && on) over = "the button";
+    else if (press && locked) {
         on = locked;
-        openedAt = lastAt = now;
-        told = false;
+        lastAt = now;
         zoom = zoomTo = kZoom;
-        finalWas = CAM::GET_FINAL_RENDERED_CAM_FOV();
+        dlog("sight: on");
     }
-    if (locked == on) lockedAt = now;
-    if (now - lockedAt > kKeep) { close("the lock is gone"); return; }
-    if (!game::alive(on) || !game::posOf(on, to)) { close("the aircraft is gone"); return; }
-    const Vector3 from = CAM::GET_GAMEPLAY_CAM_COORD(), rot = CAM::GET_GAMEPLAY_CAM_ROT(2);  // radians
-    const float x = to.x - from.x, y = to.y - from.y, z = to.z - from.z;
-    const float yaw = std::remainder(std::atan2(-x, y) - rot.z, 6.2831853f), pitch = std::atan2(z, std::hypot(x, y)) - rot.x;
-    CAM::_0x19A22EB794602C16(CAM::GET_GAMEPLAY_CAM_RELATIVE_HEADING() + yaw * 0.3f, CAM::GET_GAMEPLAY_CAM_RELATIVE_PITCH() + pitch * 0.3f);
+    if (locked && locked == on) lockedAt = now;
+    if (on && !over) over = now - lockedAt > kKeep ? "the lock is gone" : !game::alive(on) || !game::posOf(on, to) ? "the aircraft is gone" : nullptr;
+    if (over) {
+        dlog("sight: off, %s", over);
+        on = 0;
+        if (!rideOf) drop(false);
+    }
+    if (turned && keys && on && !rideOf) zoomTo = (std::min)((std::max)(zoomTo * std::pow(kNotch, float(turned)), kZoomLeast), kZoomMost);
+    if (ride(locked, missiles && keys && (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0, now) || !on) return;
+    face(to);
+    const Vector3 from = CAM::GET_GAMEPLAY_CAM_COORD();
     float fov = CAM::GET_GAMEPLAY_CAM_FOV();
     if (!(fov > 10.f && fov < 120.f)) fov = 50.f;
-    // the wheel is the zoom's here: it must not change the weapon or the radio station
-    for (const Hash h : {0x889A626Fu, 0x24E94299u, 0xC0D874E5u, 0x0C97BAC7u, 0xD0842EDFu, 0xF78D7337u, 0xFD0F0C2Cu, 0xCC1075A7u, 0x22E0F7E7u, 0x9785CE13u}) PAD::DISABLE_CONTROL_ACTION(0, h, TRUE);
-    if (turned && keys) {
-        zoomTo = (std::min)((std::max)(zoomTo * std::pow(kNotch, float(turned)), kZoomLeast), kZoomMost);
-        dlog("sight: zoom %.1f times (camera was %.0f m from it)", zoomTo, dist(CAM::GET_FINAL_RENDERED_CAM_COORD(), to));
-    }
     zoom += (zoomTo - zoom) * (1.f - std::exp(-float(now - lastAt) / 80.f));
     lastAt = now;
     const float half = std::tan(fov * 0.5f * kD2r) / zoom, halfLeast = std::tan(kNarrowest * 0.5f * kD2r);
-    const float zoomed = 2.f * std::atan((std::max)(half, halfLeast)) / kD2r;
     const float range = dist(from, to), left = (std::min)((std::max)(range * (std::min)(half / halfLeast, 1.f), kNearest), range);
     const float part = range > 1.f ? left / range : 1.f;  // of the way that stays between the two
     Vector3 eye = from;
-    eye.x = to.x - x * part; eye.y = to.y - y * part; eye.z = to.z - z * part;
-    CAM::SET_CAM_COORD(cam, eye, FALSE);
-    CAM::POINT_CAM_AT_COORD(cam, to);
-    CAM::SET_CAM_FOV(cam, zoomed);
-    if (openedAt == now) {
-        CAM::SET_CAM_ACTIVE(cam, TRUE);
-        CAM::RENDER_SCRIPT_CAMS(TRUE, TRUE, 250, TRUE, FALSE, 0);
-        dlog("sight: on, %.0f m, view %.1f to %.1f degrees, camera %.0f m from it", range, fov, zoomed, left);
-    } else if (!told && now - openedAt > 1000) {
-        told = true;
-        float sx = -1.f, sy = -1.f;
-        project(to, sx, sy);
-        dlog("sight: after 1 s the view is %.1f degrees (%.1f before), the aircraft at %.3f %.3f of the screen, the usual camera %.3f %.3f rad off", CAM::GET_FINAL_RENDERED_CAM_FOV(), finalWas, sx, sy, yaw, pitch);
-    }
+    eye.x = to.x - (to.x - from.x) * part; eye.y = to.y - (to.y - from.y) * part; eye.z = to.z - (to.z - from.z) * part;
+    show(eye, to, 2.f * std::atan((std::max)(half, halfLeast)) / kD2r, false);
 }
 }  // namespace sight
 
@@ -1430,6 +1493,7 @@ void scriptMain() {
     ULONGLONG scanned = 0, said = 0;
     ULONGLONG play = 1;  // ms of play, from the game's own timer: the PC's clock goes on while the game is paused
     int timerWas = 0;
+    bool apcMissiles = false;  // in the APC with its missile turret, as of the last frame
     for (;;) {
         WAIT(0);
         support::tick();
@@ -1439,7 +1503,7 @@ void scriptMain() {
             timerWas = t;
         }
         const bool draw = drawAllowed(GetTickCount64());
-        sight::tick(picked && game::alive(picked) && aircraft(picked) ? picked : 0, draw, GetTickCount64());
+        sight::tick(picked && game::alive(picked) && aircraft(picked) ? picked : 0, apcMissiles, draw, GetTickCount64());
         if (g_dev) {
             hotReloadTick();
             static bool lazerKey = false, apcKey = false, dumpKey = false;
@@ -1459,6 +1523,7 @@ void scriptMain() {
         const Ped me = PLAYER::PLAYER_PED_ID();
         if (!ENTITY::DOES_ENTITY_EXIST(me) || !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) {
             sight::close("on foot");
+            apcMissiles = false;
             ridgway::restore();
             flight::speed(0);
             flight::restore(flight::kLongMs, now);
@@ -1472,7 +1537,8 @@ void scriptMain() {
         if (!ENTITY::DOES_ENTITY_EXIST(car) || !game::ready()) continue;
         const uint32_t weapon = vehicleWeapon(me);
         ridgway::tick(weapon, game::pointerOf(me));
-        flight::tick(game::pointerOf(me), modelOf(car) == kApcModel, now);
+        apcMissiles = modelOf(car) == kApcModel && weapon == kApcMissiles;
+        flight::tick(game::pointerOf(me), apcMissiles, now);
         flight::restore(flight::kLongMs, now);
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
         {
@@ -1513,7 +1579,13 @@ void scriptMain() {
         pollProbes(now);
         const bool modeKey = g_modeKey;
         g_modeKey = false;
-        if (!locksFrom(carModel)) { picked = 0; handTargetToGame(0); continue; }
+        if (!locksFrom(carModel, weapon)) {
+            if (picked) dlog("drop: weapon %08X does not lock", weapon);
+            if (weapon) sight::close("another weapon");  // 0: only for a moment, or no weapon: the lock's own time covers it
+            picked = 0;
+            handTargetToGame(0);
+            continue;
+        }
         if (modeKey) {
             g_mode = (g_mode + 1) % kModes;
             const char* const names[kModes] = {"Lock-on: aircraft and ground", "Lock-on: aircraft only", "Lock-on: ground only"};
