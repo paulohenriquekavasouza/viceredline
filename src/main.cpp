@@ -172,6 +172,58 @@ bool spotOf(const Vector3& at, const Vector3& me, Spot& s, float range) {
     return true;
 }
 
+// What the mod locks: numpad + goes through the three, in a vehicle that locks. Ground takes boats too.
+enum Mode { kHybrid, kAir, kGround, kModes };
+int g_mode = kHybrid;
+volatile bool g_modeKey = false;
+void onKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL up) {
+    if (key == VK_ADD && !up && !wasDown) g_modeKey = true;
+}
+bool modeTakes(bool isAircraft) { return g_mode == kHybrid || (g_mode == kAir) == isAircraft; }
+
+// The pause menu and the map stop this script and ViceHook keeps the last frame it drew, so nothing may be drawn from the frame
+// the game is told to open them (found with ViceBridge). Asked once a frame.
+bool drawAllowed(ULONGLONG now) {
+    static ULONGLONG lastFrame = 0, resume = 0, lastAdvance = 0;
+    static int clock = 0;
+    if (lastFrame && now - lastFrame > 700) resume = now + 65;
+    const int gameTime = MISC::GET_GAME_TIMER();
+    if (gameTime != clock) lastAdvance = now;
+    clock = gameTime;
+    lastFrame = now;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    const Hash kPause = 0xD82E0BD2, kPauseAlternate = 0x4A903C11, kMap = 0xE31C6A41;  // INPUT_FRONTEND_PAUSE(_ALTERNATE), INPUT_MAP
+    if (pid != GetCurrentProcessId() || (GetAsyncKeyState(VK_ESCAPE) & 0x8000) || PAD::IS_CONTROL_PRESSED(0, kPause) ||
+        PAD::IS_CONTROL_PRESSED(0, kPauseAlternate) || PAD::IS_CONTROL_PRESSED(0, kMap))
+        resume = now + 500;
+    return now >= resume && now - lastAdvance < 120 && !CAM::IS_SCREEN_FADED_OUT();
+}
+
+// Under the reticle, for a locked aircraft: how far it is, how fast it goes, from its position every quarter of a second, and the
+// seconds until your missile gets there (hit < 0: none on its way). now leaves out the time spent paused.
+void readout(uintptr_t target, const Vector3& pos, float d, float hit, bool draw, ULONGLONG now) {
+    static uintptr_t was = 0;
+    static Vector3 from{};
+    static ULONGLONG since = 0;
+    static float kmh = -1.f;
+    if (target != was) { was = target; from = pos; since = now; kmh = -1.f; }
+    else if (now - since >= 250) {
+        const float v = dist(pos, from) * 3600.f / float(now - since);
+        kmh = kmh < 0.f ? v : kmh + (v - kmh) * 0.5f;
+        from = pos; since = now;
+    }
+    float x, y;
+    if (!draw || !project(pos, x, y)) return;
+    char text[64];
+    int n = snprintf(text, sizeof text, "%.0f m", d);
+    if (kmh >= 0.f) n += snprintf(text + n, sizeof text - n, "  |  %.0f km/h", kmh);
+    if (hit >= 0.f) snprintf(text + n, sizeof text - n, "  |  %.0f s", std::ceil(hit));
+    y += 0.021f;  // just clear of the reticle
+    drawText(text, x + 0.0008f, y + 0.0014f, 0.015f, 0x000000C0, 1);
+    drawText(text, x, y, 0.015f, 0xFFFFFFF0, 1);
+}
+
 // The weapon of the vehicle you're in, 0 when the game says you hold none.
 uint32_t vehicleWeapon(const Ped& me) {
     alignas(16) uint64_t out[4] = {};
@@ -916,7 +968,6 @@ void hotReloadTick() {
 // Lazer (+0x230..+0x238, meaning unknown) and the flags. Changed only if it holds what the files do, and put back afterwards.
 namespace ridgway {
 uintptr_t def = 0, base = 0, ammo = 0;  // what is changed now, 0: nothing
-bool on = true;  // numpad "+" turns it off to compare
 bool warned = false;
 struct Field { int off; uint32_t was, now; };
 const Field kFields[] = {{0x218, 0, 0x3F400000}, {0x21C, 0, 0x3E19999A}, {0x230, 0, 0x3F800000}, {0x234, 0, 0x3F800000}, {0x238, 0, 0x3F800000}};
@@ -965,7 +1016,7 @@ Weapon find(uintptr_t ped) {
 }
 
 void apply(uintptr_t ped) {
-    if (def || !on || !ped || !game::ready()) return;
+    if (def || !ped || !game::ready()) return;
     __try {
         const Weapon w = find(ped);
         if (!w.data) return;
@@ -1007,14 +1058,6 @@ void tick(uint32_t weapon, uintptr_t ped) {
     static uint32_t was = 0;
     if (g_dev && weapon != was) { was = weapon; if (weapon) describe(weapon, ped); }
     if (weapon == 0x33B3A657u) apply(ped); else { restore(); warned = false; }
-}
-
-void toggle() {
-    restore();
-    on = !on;
-    warned = false;
-    showNotification(on ? "ViceRedline: Ridgway test on" : "ViceRedline: Ridgway test off");
-    log("ridgway: test %s", on ? "on" : "off");
 }
 }  // namespace ridgway
 
@@ -1098,10 +1141,18 @@ void tick(uintptr_t ped, bool apc, ULONGLONG now) {
     }
 }
 
-// Dev log: every projectile in the game's pool ([0x1499AAF70], laid out as the vehicles' one; entity handle at +0x2C, matrix at
+// Every projectile in the game's pool ([0x1499AAF70], laid out as the vehicles' one; entity handle at +0x2C, matrix at
 // [+8] & ~15), from the frame it appears to the one it is gone: how long and how far it flew and how near the lock it ended.
-struct Shot { uint32_t handle; ULONGLONG born; Vector3 from, last; float nearest; };
-Shot shots[64];
+// The ones you fired keep the aircraft they were fired at, so the reticle's countdown is always about that one.
+struct Shot {
+    uint32_t handle; ULONGLONG born; Vector3 from, last; float nearest;
+    bool close, mine;      // first seen beside your vehicle; has left it right after you fired
+    uint32_t target;       // the handle of what was locked as it left, 0: nothing
+    float sampleD, closing;  // its distance to the target at sampleAt, and how fast that shrinks (m/s, < 0: not known yet)
+    ULONGLONG sampleAt;
+};
+Shot shots[256];
+ULONGLONG lastFired = 0;
 bool projectile(uint32_t i, uint32_t& handle, Vector3& pos, uint32_t& cap) {
     __try {
         const uintptr_t p = *game::at<const uintptr_t*>(0x99AAF70);
@@ -1119,21 +1170,48 @@ bool projectile(uint32_t i, uint32_t& handle, Vector3& pos, uint32_t& cap) {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { cap = 0; return false; }
 }
-void watch(ULONGLONG now, const Vector3* target) {
+// Every frame. car: yours, target / targetHandle: the lock (null, 0: none). now leaves out the time spent paused.
+void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t targetHandle) {
     if (!game::ready()) return;
-    uint32_t cap = 64;
-    for (uint32_t i = 0; i < 64; ++i) {
+    uint32_t cap = 256;
+    for (uint32_t i = 0; i < 256; ++i) {
         uint32_t h = 0;
         Vector3 pos{};
         const bool here = i < cap && projectile(i, h, pos, cap);
         Shot& s = shots[i];
         if (s.handle && (!here || h != s.handle)) {
-            if (dist(s.from, s.last) > 10.f) log("missile: gone after %.2f s, %.0f m from where it started, %.0f m from the lock (nearest %.0f m)", float(now - s.born) / 1000.f, dist(s.from, s.last), target ? dist(s.last, *target) : -1.f, s.nearest < 1e8f ? s.nearest : -1.f);
+            if (dist(s.from, s.last) > 10.f) dlog("missile: gone after %.2f s, %.0f m from where it started, %.0f m from the lock (nearest %.0f m)%s", float(now - s.born) / 1000.f, dist(s.from, s.last), target ? dist(s.last, *target) : -1.f, s.nearest < 1e8f ? s.nearest : -1.f, s.mine ? ", yours" : "");
             s.handle = 0;
         }
-        if (here && !s.handle) s = Shot{h, now, pos, pos, 1e9f};
-        if (here) { s.last = pos; if (target) s.nearest = (std::min)(s.nearest, dist(pos, *target)); }
+        if (!here) continue;
+        if (!s.handle) {
+            s = Shot{};
+            s.handle = h; s.born = now; s.from = pos; s.nearest = 1e9f; s.closing = -1.f;
+            s.close = car && dist(pos, *car) < 40.f;
+        }
+        s.last = pos;
+        if (target) s.nearest = (std::min)(s.nearest, dist(pos, *target));
+        if (s.close && !s.mine) {  // the loaded ones are in the pool too, and move with the vehicle
+            s.target = targetHandle;
+            s.mine = car && dist(pos, *car) > 25.f && lastFired && now - lastFired < 3000;
+        }
+        if (!s.mine || !target || !targetHandle || s.target != targetHandle) continue;
+        const float d = dist(pos, *target);
+        if (!s.sampleAt || now - s.sampleAt > 1000) { s.sampleD = d; s.sampleAt = now; }  // first look, or you locked another in between
+        else if (now - s.sampleAt >= 250) {
+            const float v = (std::max)((s.sampleD - d) * 1000.f / float(now - s.sampleAt), 0.f);
+            s.closing = s.closing < 0.f ? v : s.closing + (v - s.closing) * 0.4f;
+            s.sampleD = d; s.sampleAt = now;
+        }
     }
+}
+// Seconds until the first missile you fired at the locked target reaches it, < 0: none on its way. One that went past it no longer
+// closes in and leaves the place to the next.
+float hitsIn(uint32_t targetHandle, const Vector3& target) {
+    const Shot* first = nullptr;
+    for (const Shot& s : shots)
+        if (s.handle && s.mine && targetHandle && s.target == targetHandle && s.closing > 30.f && (!first || s.born < first->born)) first = &s;
+    return first ? dist(first->last, target) / first->closing : -1.f;
 }
 }  // namespace flight
 
@@ -1168,9 +1246,16 @@ void scriptMain() {
     std::vector<Cand> cands;
     bool fireWas = false;
     ULONGLONG scanned = 0, said = 0;
+    ULONGLONG play = 1, frameAt = 0;  // ms of play: the script stops while the game is paused, the PC's clock does not
     for (;;) {
         WAIT(0);
         support::tick();
+        {
+            const ULONGLONG t = GetTickCount64();
+            if (frameAt) play += (std::min)(t - frameAt, 100ull);
+            frameAt = t;
+        }
+        const bool draw = drawAllowed(frameAt);
         if (g_dev) {
             hotReloadTick();
             static bool lazerKey = false, apcKey = false, dumpKey = false;
@@ -1185,10 +1270,6 @@ void scriptMain() {
             if (apcDown && !apcKey) { picked = 0; handTargetToGame(0); spawnArmedApc(); }
             lazerKey = lazerDown;
             apcKey = apcDown;
-            static bool toggleKey = false;
-            const bool toggleDown = (GetAsyncKeyState(VK_ADD) & 0x8000) != 0;
-            if (toggleDown && !toggleKey) ridgway::toggle();
-            toggleKey = toggleDown;
         }
         const ULONGLONG now = GetTickCount64();
         const Ped me = PLAYER::PLAYER_PED_ID();
@@ -1196,7 +1277,8 @@ void scriptMain() {
             ridgway::restore();
             flight::speed(0);
             flight::restore(flight::kLongMs, now);
-            if (g_dev) flight::watch(now, nullptr);
+            flight::watch(play, nullptr, nullptr, 0);
+            g_modeKey = false;  // on foot the key does nothing, now or later
             picked = 0;
             handTargetToGame(0);
             continue;
@@ -1207,11 +1289,12 @@ void scriptMain() {
         ridgway::tick(weapon, game::pointerOf(me));
         flight::tick(game::pointerOf(me), modelOf(car) == kApcModel, now);
         flight::restore(flight::kLongMs, now);
-        if (g_dev) {
-            Vector3 p{};
-            flight::watch(now, picked && game::posOf(picked, p) ? &p : nullptr);
-        }
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
+        {
+            Vector3 p{};
+            const bool on = picked && (!game::poolOk || game::alive(picked)) && game::posOf(picked, p);
+            flight::watch(play, &at, on ? &p : nullptr, on ? handleOf(picked) : 0);
+        }
         float fov = CAM::GET_GAMEPLAY_CAM_FOV();
         if (!(fov > 10.f && fov < 120.f)) fov = 50.f;
         const float tanHalf = std::tan(fov * 0.5f * 0.0174533f);
@@ -1243,7 +1326,15 @@ void scriptMain() {
             logGameTarget("aim", true, gameAim, at);
         }
         pollProbes(now);
+        const bool modeKey = g_modeKey;
+        g_modeKey = false;
         if (!locksFrom(carModel)) { picked = 0; handTargetToGame(0); continue; }
+        if (modeKey) {
+            g_mode = (g_mode + 1) % kModes;
+            const char* const names[kModes] = {"Lock-on: aircraft and ground", "Lock-on: aircraft only", "Lock-on: ground only"};
+            showNotification(names[g_mode]);
+            dlog("%s", names[g_mode]);
+        }
         if (now - scanned >= kScanEvery) {
             scanned = now;
             LARGE_INTEGER t0, t1, hz;
@@ -1283,6 +1374,7 @@ void scriptMain() {
                 else if (aimed) dlog("game candidate: off screen or unreadable");
             }
             const auto consider = [&](uintptr_t ptr, const Vector3& pos, bool moving, const Entity& e, float closing) {
+                if (!modeTakes(aircraft(ptr))) return;
                 Spot sp;
                 const float d = dist(pos, at);
                 const float leave = inApc && d < kHoldNear ? kLeaveNear : kLeave;
@@ -1380,9 +1472,18 @@ void scriptMain() {
                                            : ENTITY::DOES_ENTITY_EXIST(target) && (pos = ENTITY::GET_ENTITY_COORDS(target, TRUE), true);
             Spot sp{};
             if (!here || healthOf(picked) < kMinHealth) { dlog("drop: lock wrecked or gone"); picked = 0; }
+            else if (!modeTakes(aircraft(picked))) picked = 0;  // the mode has just changed
             else if (!spotOf(pos, at, sp, reach) || sp.cheb > kLeave) { dlog("drop: lock left the view"); picked = 0; }
             else if (inApc && dist(pos, at) > kApcLeave && !aircraft(picked)) { dlog("drop: too far for this vehicle"); picked = 0; }
-            else targetDist = pickedAt = dist(pos, at);
+            else {
+                targetDist = pickedAt = dist(pos, at);
+                if (aircraft(picked)) {
+                    const float hit = flight::hitsIn(handleOf(picked), pos);
+                    readout(picked, pos, pickedAt, hit, draw, play);
+                    static ULONGLONG told = 0;
+                    if (hit >= 0.f && play - told >= 2000) { told = play; dlog("missile: hits in %.1f s", hit); }
+                }
+            }
         }
         flight::aim(picked, pickedAt, now);
         handTargetToGame(picked);
@@ -1397,6 +1498,7 @@ void scriptMain() {
         if (shooting && !fireWas) dlog("fire: weapon %08X, mod target %d at %.0f m, health %.0f, reticle state %d, launch speed %.0f m/s", weapon,
                                       picked != 0, pickedAt, picked ? healthOf(picked) : 0.f, reticleState(), flight::fastAt ? flight::launch : -1.f);
         fireWas = shooting;
+        if (shooting) flight::lastFired = play;
     }
 }
 
@@ -1407,6 +1509,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
         DisableThreadLibraryCalls(module);
         g_self = module;
         scriptRegister(module, scriptMain);
+        keyboardHandlerRegister(onKey);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (!exiting) {  // unloaded with the game running: the next copy expects the game's own data and code
             ridgway::restore();
@@ -1414,6 +1517,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
             flight::restore(0, GetTickCount64());
             game::holdKeep(false);
         }
+        keyboardHandlerUnregister(onKey);
         scriptUnregister(module);
     }
     return TRUE;
