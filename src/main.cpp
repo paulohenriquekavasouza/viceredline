@@ -34,7 +34,7 @@ const uint64_t kRidgwayModel = 0x4F0A932DE35A0E73ull;  // same short range as th
 const uint64_t kLazerModel = 0x6C0088BE0B1440A1ull;
 const float kApcRange = 250.f;    // m
 const float kApcLeave = 300.f;    // m
-const float kAirRange = 5000.f;  // m: both against aircraft, as anti-air vehicles (the range of their missiles in the game's data)
+const float kAirRange = 8000.f;  // m: both against aircraft, as anti-air vehicles (a missile was seen flying 10 km)
 // The only vehicles the mod locks from. The game shows its reticle for any vehicle weapon once it has a target, so without
 // this the Pumper's (firetruk2) water cannon locked too.
 bool locksFrom(uint64_t model) { return model == kLazerModel || model == kApcModel || model == kRidgwayModel; }
@@ -1093,15 +1093,17 @@ uintptr_t ammoOf(uintptr_t ped, uint32_t& id) {
 // least. In the air they do a bit over twice that: 155 m/s on average from 70, 408 from 200, which was too fast to turn into near
 // aircraft (28/12/2026). The Lazer fires the same ammo, so this stays on only while you are in the APC.
 const uint32_t kLaunchWas = 0x428C0000u;                // 70 m/s
-const float kLaunchMin = 70.f, kLaunchMax = 140.f;      // m/s: about 155 and 300 in the air
+const float kLaunchMin = 70.f, kLaunchMax = 300.f;      // m/s: about 155 and 600 in the air
+const float kLaunchAir = 100.f;                         // m/s: the least against aircraft
 const float kInAir = 2.1f;                              // speed in the air / launch speed
-const float kArrive = 8.f;                              // s: the flight time aimed for, between those two
+const float kArrive = 5.f;                              // s: the flight time aimed for, between those two
 uintptr_t fastAt = 0;        // the APC's ammo while the mod sets its launch speed
 float launch = kLaunchMin;   // what is in there now
+float away = 0.f;            // how fast the locked target gets farther, m/s
 
-// away: how fast the target gets farther, m/s; one coming at you needs no less than the distance asks for.
-float launchFor(float d, float away) {
-    return (std::min)((std::max)((d / kArrive + (std::max)(away, 0.f)) / kInAir, kLaunchMin), kLaunchMax);
+// A target coming at you needs no less than the distance asks for.
+float launchFor(float d, float leaving, bool air) {
+    return (std::min)((std::max)((d / kArrive + (std::max)(leaving, 0.f)) / kInAir, air ? kLaunchAir : kLaunchMin), kLaunchMax);
 }
 void setLaunch(float v) {
     if (!fastAt || v == launch) return;
@@ -1119,12 +1121,12 @@ void speed(uintptr_t at) {  // the ammo to take over, 0: back to the game's own 
 }
 void aim(uintptr_t target, float d, ULONGLONG now) {  // every tick, so the speed is right whenever you fire
     static uintptr_t was = 0;
-    static float wasD = 0.f, away = 0.f;
+    static float wasD = 0.f;
     static ULONGLONG wasAt = 0;
     if (!target) { was = 0; setLaunch(kLaunchMin); return; }
     if (target != was) { was = target; wasD = d; wasAt = now; away = 0.f; }
     else if (now - wasAt >= 250) { away = (d - wasD) * 1000.f / float(now - wasAt); wasD = d; wasAt = now; }
-    setLaunch(launchFor(d, away));
+    setLaunch(launchFor(d, away, aircraft(target)));
 }
 void tick(uintptr_t ped, bool apc, ULONGLONG now) {
     static ULONGLONG next = 0;
@@ -1150,6 +1152,7 @@ struct Shot {
     uint32_t target;       // the handle of what was locked as it left, 0: nothing
     float sampleD, closing;  // its distance to the target at sampleAt, and how fast that shrinks (m/s, < 0: not known yet)
     ULONGLONG sampleAt;
+    float expect;            // the closing speed it should get to, 0: not known (only the APC's launch speed is ours)
 };
 Shot shots[256];
 ULONGLONG lastFired = 0;
@@ -1194,6 +1197,7 @@ void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t ta
         if (s.close && !s.mine) {  // the loaded ones are in the pool too, and move with the vehicle
             s.target = targetHandle;
             s.mine = car && dist(pos, *car) > 25.f && lastFired && now - lastFired < 3000;
+            if (s.mine && fastAt) s.expect = launch * kInAir - away;
         }
         if (!s.mine || !target || !targetHandle || s.target != targetHandle) continue;
         const float d = dist(pos, *target);
@@ -1207,11 +1211,16 @@ void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t ta
 }
 // Seconds until the first missile you fired at the locked target reaches it, < 0: none on its way. One that went past it no longer
 // closes in and leaves the place to the next.
-float hitsIn(uint32_t targetHandle, const Vector3& target) {
+float hitsIn(uint32_t targetHandle, const Vector3& target, ULONGLONG now) {
     const Shot* first = nullptr;
-    for (const Shot& s : shots)
-        if (s.handle && s.mine && targetHandle && s.target == targetHandle && s.closing > 30.f && (!first || s.born < first->born)) first = &s;
-    return first ? dist(first->last, target) / first->closing : -1.f;
+    float speed = 0.f;
+    for (const Shot& s : shots) {
+        if (!s.handle || !s.mine || !targetHandle || s.target != targetHandle || (first && s.born >= first->born)) continue;
+        // still speeding up in its first seconds, when what it does now would say twice the time (28/12/2026)
+        const float v = now - s.born < 3000 ? (std::max)(s.closing, s.expect) : s.closing;
+        if (v > 30.f) { first = &s; speed = v; }
+    }
+    return first ? dist(first->last, target) / speed : -1.f;
 }
 }  // namespace flight
 
@@ -1478,7 +1487,7 @@ void scriptMain() {
             else {
                 targetDist = pickedAt = dist(pos, at);
                 if (aircraft(picked)) {
-                    const float hit = flight::hitsIn(handleOf(picked), pos);
+                    const float hit = flight::hitsIn(handleOf(picked), pos, play);
                     readout(picked, pos, pickedAt, hit, draw, play);
                     static ULONGLONG told = 0;
                     if (hit >= 0.f && play - told >= 2000) { told = play; dlog("missile: hits in %.1f s", hit); }
