@@ -2,7 +2,6 @@
 // the game as its lock-on target, so its own reticle locks it and its own weapons home in on it.
 // First prototype, with diagnostics on: what the game's vehicle weapons fire isn't known yet. Natives only.
 #include <windows.h>
-#include <tlhelp32.h>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -17,7 +16,7 @@
 
 namespace {
 
-#define VERSION "1.0.3-alpha"
+#define VERSION "1.0.4-alpha"
 const float kRange = 1000.f;      // m
 const float kEnter = 0.55f;       // a vehicle is picked only inside this share of the screen around the middle (0 middle .. 1 edge)
 const float kLeave = 0.70f;       // and the lock is let go at once past this one (the gap keeps the border from flickering)
@@ -28,13 +27,14 @@ const float kMinSize = 0.04f;     // half-screen-heights: no vehicle looks small
 const float kNearWeight = 5.f;     // score per kRange of distance: a near vehicle beats a far one a bit more centred (was 0.25)
 const float kAspect = 16.f / 9.f; // ponytail: assumed; read the window's size if ultrawide matters
 const ULONGLONG kScanEvery = 200;  // ms
-// Driving the Police APC (3E44C05A19E2EBBD) (0.11.15): other vehicles are picked only this near (the rest keep kRange),
-// and a lock is let go past kApcLeave, so it does not flicker at the edge.
+// Driving the Police APC (3E44C05A19E2EBBD) or the Ridgway: ground vehicles and boats are picked only this near (aircraft
+// up to kAirRange), and a lock is let go past kApcLeave, so it does not flicker at the edge.
 const uint64_t kApcModel = 0x3E44C05A19E2EBBDull;
 const uint64_t kRidgwayModel = 0x4F0A932DE35A0E73ull;  // same short range as the APC
 const uint64_t kLazerModel = 0x6C0088BE0B1440A1ull;
 const float kApcRange = 250.f;    // m
 const float kApcLeave = 300.f;    // m
+const float kAirRange = 5000.f;  // m: both against aircraft, as anti-air vehicles (the range of their missiles in the game's data)
 // The only vehicles the mod locks from. The game shows its reticle for any vehicle weapon once it has a target, so without
 // this the Pumper's (firetruk2) water cannon locked too.
 bool locksFrom(uint64_t model) { return model == kLazerModel || model == kApcModel || model == kRidgwayModel; }
@@ -54,12 +54,20 @@ void log(const char* f, ...) {
     logLine(line);
 }
 
-// Diagnostics, the hardware-breakpoint watch, the test helpers and hot reload exist only in the dev build (build.bat dev).
-#ifdef VICEREDLINE_DEV
-#define dlog(...) log(__VA_ARGS__)
-#else
-#define dlog(...) ((void)0)
-#endif
+// Development mode: diagnostics in the log, the test keys and hot reload. On when a file named phk.dev is in this plugin's
+// folder; read once, at load.
+HMODULE g_self = nullptr;
+bool g_dev = false;
+bool devFileHere() {
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(g_self, path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    wchar_t* slash = wcsrchr(path, L'\\');
+    if (!slash || slash + 1 - path + 8 > MAX_PATH) return false;
+    wcscpy_s(slash + 1, path + MAX_PATH - slash - 1, L"phk.dev");
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+#define dlog(...) do { if (g_dev) log(__VA_ARGS__); } while (0)
 
 bool gameHasFocus() {
     DWORD pid = 0;
@@ -155,9 +163,9 @@ bool project(const Vector3& at, float& sx, float& sy) {
 // Where a point is on the screen: cheb 0 middle .. 1 the screen's edge (the larger of its two axes), off its distance from
 // the middle in half-screen-heights. false: beyond range, behind you or off screen.
 struct Spot { float cheb, off; };
-bool spotOf(const Vector3& at, const Vector3& me, Spot& s) {
+bool spotOf(const Vector3& at, const Vector3& me, Spot& s, float range) {
     float sx, sy;
-    if (dist(at, me) > kRange || !project(at, sx, sy)) return false;
+    if (dist(at, me) > range || !project(at, sx, sy)) return false;
     const float dx = (sx - 0.5f) * 2.f, dy = (sy - 0.5f) * 2.f;
     s.cheb = (std::max)(std::fabs(dx), std::fabs(dy));
     s.off = std::sqrt(dx * dx * kAspect * kAspect + dy * dy);
@@ -247,35 +255,34 @@ void holdCamera(bool on) {
 // (0x1407C89B0), so the reticle sat at state 3. That store becomes a nop while the mod holds a handle.
 const Patch kKeep = {0x7C7E38, {0xE9, 0xB3, 0x3D, 0xD6, 0x02, 0xC6, 0x06, 0x01},
                                 {0xE9, 0xB3, 0x3D, 0xD6, 0x02, 0x0F, 0x1F, 0x00}};
-bool keepHeld = false, keepBroken = false;
 
-// The game's own clear of the target (0x1407C89B0: the "mode 3/4" update at 0x1407C7CA0 and the big state machine at
-// 0x1435201F0 both end there) zeroes the handle and the aim state at 0x1407C8A28 (mov rcx, rbx / call 0x144FDB460), so
-// the reticle was rebuilt every tick and sat at state 3. While the mod holds a handle that spot jumps to the function's
-// own epilogue (0x1407C8B9A) and the handle stays.
+// The game's own clear of the target (0x1407C89B0, 25 callers) zeroes the handle and the aim state at 0x1407C8A28 (mov rcx, rbx /
+// call 0x144FDB460), so the reticle was rebuilt every tick and sat at state 3. While the mod holds a handle that spot jumps to the
+// function's own epilogue (0x1407C8B9A) and the handle stays.
 const Patch kClear = {0x7C8A28, {0x48, 0x89, 0xD9, 0xE8, 0x30, 0x2A, 0x81, 0x04},
                                 {0xE9, 0x6D, 0x01, 0x00, 0x00, 0x0F, 0x1F, 0x00}};
-bool clearHeld = false, clearBroken = false;
+
+// The lock's timer ([[info+0x10B8]+0xE1C], white / yellow / red) is zeroed in two places even with a good handle, and the reticle
+// stayed white in long locks (27 and 28/12/2026). 0x140D77734: whenever bit 0x20 of [obj+0x16BC] is set, which the game's own target
+// search does. 0x140955524: when the weapon wants you aiming and you are not. Both jumps go while the mod holds a handle, and the mod
+// zeroes the timer itself when its target changes.
+const Patch kTimerSearch = {0xD77708, {0x00, 0x00, 0xA8, 0x20, 0x75, 0x26, 0xA8, 0x10},
+                                      {0x00, 0x00, 0xA8, 0x20, 0x66, 0x90, 0xA8, 0x10}};
+const Patch kTimerAim = {0x9556B8, {0x0F, 0x85, 0x51, 0xFE, 0xFF, 0xFF, 0xC5, 0xFA},
+                                   {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xC5, 0xFA}};
 
 void holdKeep(bool on) {
+    static struct { const Patch& p; bool held, broken; } all[] = {{kKeep}, {kClear}, {kTimerSearch}, {kTimerAim}};
     if (!ready()) return;
-    if (on != keepHeld && !keepBroken) {
-        if (memcmp(at<uint8_t*>(kKeep.rva), keepHeld ? kKeep.on : kKeep.off, 8)) {
-            keepBroken = true;
-            log("keep lock: code not as expected, left alone");
-        } else {
-            store(kKeep, on);
-            keepHeld = on;
+    for (auto& h : all) {
+        if (on == h.held || h.broken) continue;
+        if (memcmp(at<uint8_t*>(h.p.rva), h.held ? h.p.on : h.p.off, 8)) {
+            h.broken = true;
+            log("keep lock: code at %llX not as expected, left alone", static_cast<unsigned long long>(h.p.rva));
+            continue;
         }
-    }
-    if (on != clearHeld && !clearBroken) {
-        if (memcmp(at<uint8_t*>(kClear.rva), clearHeld ? kClear.on : kClear.off, 8)) {
-            clearBroken = true;
-            log("keep lock: clear code not as expected, left alone");
-        } else {
-            store(kClear, on);
-            clearHeld = on;
-        }
+        store(h.p, on);
+        h.held = on;
     }
 }
 
@@ -366,7 +373,6 @@ void checkPool(uintptr_t own, const Vector3& ownAt, const std::vector<Known>& ot
         v.size, posPtr < 0 ? "slot" : "pointer", posPtr < 0 ? posOff : (posPtr << 16 | posOff), int(others.size()));
 }
 
-#ifdef VICEREDLINE_DEV
 // Who is in a vehicle, read from the vehicle itself instead of the game's seat count (which answers 0 for distant
 // vehicles). Calibrated once while you sit in a car: every place in its slot, or one pointer away, holding your ped's
 // pointer. Diagnostic for now: each place is compared against moving vehicles (surely occupied) and against the game's
@@ -413,7 +419,6 @@ void sampleDriver(uintptr_t ptr, bool moving, bool gameSays, bool distant) {
         if (!moving && !gameSays && distant) ++(f ? t.farYes : t.farNo);  // the game says empty, distant away: the case to fix
     }
 }
-#endif
 }  // namespace game
 
 // Offers the mod's pick to the game as its lock-on candidate, and takes it back when there is none.
@@ -432,26 +437,21 @@ uint32_t handleOf(uintptr_t entity) {
 // Whether someone is in the vehicle (a seat, the driver's included): the game's own count behind
 // GET_VEHICLE_NUMBER_OF_PASSENGERS, 0x1411F9EB0(seats, include driver, include dead, mode, out), on the seats of the
 // vehicle's id (0x144EB3780([vehicle+0x9C]) + 0x40). Comes back 0 for distant vehicles, so moving ones count too.
-#ifdef VICEREDLINE_DEV
 int seatsNone[2], seatsSome[2], seatsCounted[2];  // [near, distant]: no seat object / seat object / counted someone
 bool occFar = false;
 float occDist = 1e9f;
-#endif
 bool occupied(uintptr_t vehicle) {
     using Seats = uintptr_t (*)(uint32_t);
     using Count = int (*)(uintptr_t, uint8_t, uint8_t, uint8_t, void*);
     uint32_t id;
     __try { id = *reinterpret_cast<const uint32_t*>(vehicle + 0x9C); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
     const uintptr_t seats = game::at<Seats>(0x4EB3780)(id);
-#ifdef VICEREDLINE_DEV
     ++(seats ? seatsSome : seatsNone)[occFar];
-#endif
     if (!seats) return false;
     // mode 0 walks the seat list, mode 1 asks seat by seat (0x1410EABC0); a Humvee with only its gunner failed mode 0
     const bool any = game::at<Count>(0x11F9EB0)(seats + 0x40, 1, 1, 0, nullptr) > 0 || game::at<Count>(0x11F9EB0)(seats + 0x40, 1, 1, 1, nullptr) > 0;
-#ifdef VICEREDLINE_DEV
     if (any) ++seatsCounted[occFar];
-    else if (occDist < 120.f) {  // diagnostic: a near vehicle called empty; what do its 16 seat handles (seats+0x44) hold?
+    else if (g_dev && occDist < 120.f) {  // diagnostic: a near vehicle called empty; what do its 16 seat handles (seats+0x44) hold?
         static uintptr_t lastV[8] = {};
         static ULONGLONG lastAt[8] = {};
         const ULONGLONG now = GetTickCount64();
@@ -470,9 +470,15 @@ bool occupied(uintptr_t vehicle) {
             log("empty at %.0f m: vehicle %llX, seats %llX, seat handles%s", occDist, static_cast<unsigned long long>(vehicle), static_cast<unsigned long long>(seats), n ? b : " none");
         }
     }
-#endif
     return any;
 }
+
+// The vehicle's type, the byte at +0xFA: 1 plane (what TASK_PLANE_MISSION and TASK_PLANE_TAXI ask for), 5 helicopter
+// (TASK_HELI_MISSION), 6 taken along with 5 by IS_HELI_PART_BROKEN. -1: unreadable.
+int typeOf(uintptr_t vehicle) {
+    __try { return *reinterpret_cast<const uint8_t*>(vehicle + 0xFA); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+}
+bool aircraft(uintptr_t vehicle) { const int t = typeOf(vehicle); return t == 1 || t == 5 || t == 6; }
 
 // The entity's health as GET_ENTITY_HEALTH reads it: its handler (0x143C09F50 -> 0x145DAB190) resolves the reference
 // to the same entity pointer the pool holds, then calls 0x1402BA4E0(entity, float* health, float* max). -1: unreadable.
@@ -520,16 +526,14 @@ void lockedSound(uintptr_t ped) {
             }
             if (ent) local = game::at<Local>(0x4DA28F0)(*reinterpret_cast<const uint32_t*>(ent + 0x9C));
             game::at<Play>(0x246F420)(w);
-#ifdef VICEREDLINE_DEV
             // Whether the weapon's sound set holds the tones at all: 0x14246F320(out, weapon, &hash), out -1 = not there.
             using Find = void (*)(uint64_t*, uintptr_t, const uint32_t*);
-            for (const uint32_t hash : {0x471C330Du, 0xD3D4CC5Cu}) {
+            if (g_dev) for (const uint32_t hash : {0x471C330Du, 0xD3D4CC5Cu}) {
                 uint64_t out = 0;
                 game::at<Find>(0x246F320)(&out, w, &hash);
                 log("locked sound: tone %08X in the weapon's sound set: %016llX%s", hash, static_cast<unsigned long long>(out),
                     out == ~0ull ? " (not there)" : "");
             }
-#endif
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { dlog("locked sound: exception (weapon %p)", reinterpret_cast<void*>(w)); return; }
     dlog("locked sound: weapon %p, owner %p flag7 %d, source %p entity %p local player %d", reinterpret_cast<void*>(w),
@@ -539,106 +543,13 @@ void lockedSound(uintptr_t ped) {
 // The camera: the game's own lock setter (0x14351A330) sets bit 1 of +0x106E when you are in a vehicle, and with it
 // set the look-at (0x14073ECE0) does not turn to the lock. Raw writes of the handle left it clear, so the camera
 // turned. The mod sets it while its handle is in, and clears it on release if it set it.
-float targetDist = 0.f;  // for the log (dev build)
-
-#ifdef VICEREDLINE_DEV
-// Diagnostic: who clears our handle. A hardware write watch (DR0) on [obj+0xFC0] in every game thread for 5 s, armed
-// the first time the handle is gone by the next tick; a vectored handler keeps the game-code addresses that wrote it.
-namespace watch {
-uintptr_t addr = 0;
-ULONGLONG armedAt = 0;
-int uses = 0;  // up to 3 watches a session
-uintptr_t rips[16] = {}, callers[16][4] = {};
-volatile LONG counts[16] = {};
-LONG CALLBACK onStep(EXCEPTION_POINTERS* e) {
-    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(e->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
-    e->ContextRecord->Dr6 = 0;
-    const uintptr_t rip = e->ContextRecord->Rip;
-    // The first return address on the stack inside the game image: who called the copy that wrote it.
-    uintptr_t caller[4] = {};
-    const uintptr_t lo = game::base, hi = lo + 0x10000000;
-    const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(e->ContextRecord->Rsp);
-    for (int k = 0, n = 0; k < 256 && n < 4; ++k) if (sp[k] > lo && sp[k] < hi) caller[n++] = sp[k];
-    for (int i = 0; i < 16; ++i) {
-        if (rips[i] == rip) { InterlockedIncrement(&counts[i]); if (!callers[i][0]) memcpy(callers[i], caller, sizeof caller); break; }
-        if (!rips[i] && InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(&rips[i]), LONG64(rip), 0) == 0) {
-            memcpy(callers[i], caller, sizeof caller);
-            InterlockedIncrement(&counts[i]);
-            break;
-        }
-    }
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-void setAll(uintptr_t a) {
-    const DWORD me = GetCurrentThreadId(), pid = GetCurrentProcessId();
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    THREADENTRY32 t{sizeof(t)};
-    int n = 0;
-    for (BOOL ok = Thread32First(snap, &t); ok; ok = Thread32Next(snap, &t)) {
-        if (t.th32OwnerProcessID != pid || t.th32ThreadID == me) continue;
-        HANDLE h = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, t.th32ThreadID);
-        if (!h) continue;
-        if (SuspendThread(h) != DWORD(-1)) {
-            CONTEXT c{};
-            c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            if (GetThreadContext(h, &c)) {
-                c.Dr0 = a;
-                c.Dr7 = a ? (c.Dr7 & ~0xF0003ull) | 1ull | (1ull << 16) | (3ull << 18) : (c.Dr7 & ~0xF0003ull);  // DR0: write, 4 bytes
-                if (SetThreadContext(h, &c)) ++n;
-            }
-            ResumeThread(h);
-        }
-        CloseHandle(h);
-    }
-    CloseHandle(snap);
-    log("watch: %s on %p in %d threads", a ? "armed" : "disarmed", reinterpret_cast<void*>(a ? a : addr), n);
-}
-// From a helper thread, so the calling thread (the script fiber may run on the game's own thread) is watched too.
-void setAllFromHelper(uintptr_t a) {
-    HANDLE t = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD { setAll(reinterpret_cast<uintptr_t>(p)); return 0; },
-                            reinterpret_cast<LPVOID>(a), 0, nullptr);
-    if (t) { WaitForSingleObject(t, 2000); CloseHandle(t); }
-}
-void arm(uintptr_t a) {
-    if (addr || uses >= 3) return;
-    ++uses;
-    for (int i = 0; i < 16; ++i) { rips[i] = 0; counts[i] = 0; memset(callers[i], 0, sizeof callers[i]); }
-    AddVectoredExceptionHandler(1, onStep);
-    addr = a;
-    armedAt = GetTickCount64();
-    setAllFromHelper(a);
-}
-void tick(ULONGLONG now) {
-    if (!addr || now - armedAt < 5000) return;
-    setAllFromHelper(0);
-    const uintptr_t base = game::base;
-    for (int i = 0; i < 16 && rips[i]; ++i) {
-        HMODULE m = nullptr;
-        char name[MAX_PATH] = "?";
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCSTR>(rips[i]), &m))
-            GetModuleFileNameA(m, name, MAX_PATH);
-        const char* shortName = strrchr(name, '\\') ? strrchr(name, '\\') + 1 : name;
-        auto va = [&](uintptr_t a) { return static_cast<unsigned long long>(a ? a - base + 0x140000000ull : 0); };
-        log("watch: [obj+0xFC0] written %ld times, instruction before %p in %s+%llX, game stack %llX < %llX < %llX < %llX",
-            counts[i], reinterpret_cast<void*>(rips[i]), shortName,
-            static_cast<unsigned long long>(rips[i] - reinterpret_cast<uintptr_t>(m)), va(callers[i][0]), va(callers[i][1]),
-            va(callers[i][2]), va(callers[i][3]));
-    }
-    addr = 0;
-    RemoveVectoredExceptionHandler(onStep);
-}
-}  // namespace watch
-#endif
+float targetDist = 0.f;  // for the log
 
 void reticleLock(uintptr_t want) {
     static uint32_t mine = 0;
     static bool setLook = false;
-#ifdef VICEREDLINE_DEV
     static int notes = 0;
     static ULONGLONG said = 0;
-#endif
     const uintptr_t inf = game::info();
     const uintptr_t obj = inf ? game::read<uintptr_t>(inf + 0x10C8) : 0;
     if (!obj || !readable(obj + 0xFC0, 0x300)) return;
@@ -657,21 +568,19 @@ void reticleLock(uintptr_t want) {
         return;
     }
     const uint32_t h = handleOf(want);
-#ifdef VICEREDLINE_DEV
-    if (h != mine) notes = 0;
-#endif
-#ifdef VICEREDLINE_DEV
-    if (mine == h && *slot != h) watch::arm(reinterpret_cast<uintptr_t>(slot));
-    if (mine == h && *slot != h && notes < 5) { ++notes; log("reticle: our handle gone by the next tick (now %08X kind %d, target at %.0f m)", *slot, *kind, targetDist); }
-#endif
+    if (h != mine) {
+        notes = 0;
+        const uintptr_t t = game::read<uintptr_t>(inf + 0x10B8);
+        if (t && readable(t + 0xE1C, 4)) *reinterpret_cast<volatile float*>(t + 0xE1C) = 0.f;
+    }
+    if (g_dev && mine == h && *slot != h && notes < 5) { ++notes; log("reticle: our handle gone by the next tick (now %08X kind %d, target at %.0f m)", *slot, *kind, targetDist); }
     *slot = h;
     *kind = 1;
     if (!(*look & 2)) { *look = uint8_t(*look | 2); setLook = true; }
     mine = h;
     game::holdKeep(true);
-#ifdef VICEREDLINE_DEV
     const ULONGLONG now = GetTickCount64();
-    if (now - said >= 500) {
+    if (g_dev && now - said >= 500) {
         said = now;
         const uintptr_t timer = game::read<uintptr_t>(inf + 0x10B8);
         // The HUD object the game colours (0x1407C7F20 ends: rdi = 0x144DD7510(ped id), sf = 0x14518CF10([rdi+0x9C]), its +0xD8 is 0 / 1 / 2
@@ -689,13 +598,12 @@ void reticleLock(uintptr_t want) {
         log("reticle hud: object %llX, ref %08X, sf object %llX, its colour %d", static_cast<unsigned long long>(hudObj), hudRef,
             static_cast<unsigned long long>(hudSf), hudColour);
         const uintptr_t modeInfo = game::read<uintptr_t>(inf + 0x10D0);  // [info+0x10D0]: +0x18 is the targeting mode the game's lock code switches on
-        log("reticle: handle %08X at %.0f m, state %d, locked for %.2f s, +106E %02X (ours %d), +1709 %02X, +16B0 %02X, "
+        log("reticle: handle %08X at %.0f m, state %d, locked for %.2f s, +106E %02X (ours %d), +1709 %02X, +16BC %02X, "
             "+1700 %08X, targeting mode info flags %X / +14 %d / +18 %d", h, targetDist, game::read<int>(obj + 0x12C0), timer ? game::read<float>(timer + 0xE1C) : -1.f,
-            *look, setLook, game::read<uint8_t>(obj + 0x1709), game::read<uint8_t>(obj + 0x16B0),
+            *look, setLook, game::read<uint8_t>(obj + 0x1709), game::read<uint8_t>(obj + 0x16BC),
             game::read<uint32_t>(obj + 0x1700), modeInfo ? game::read<uint32_t>(modeInfo + 0x10) : 0u,
             modeInfo ? game::read<int>(modeInfo + 0x14) : -1, modeInfo ? game::read<int>(modeInfo + 0x18) : -1);
     }
-#endif
 }
 
 // The vehicle (pointer) the reticle locks, 0: none.
@@ -718,7 +626,6 @@ uintptr_t gameCandidate() {
 const float kCandidateBonus = 0.35f;  // score multiplier for the game's own candidate (beats the lock's 0.5 stickiness)
 const float kCandidateEnter = 0.80f;  // and it may be picked this far from the middle of the screen
 
-#ifdef VICEREDLINE_DEV
 // What the game itself holds as your lock and as your aim target (static analysis: its own vehicle lock). Logged on
 // change only, to see whether it works from a vehicle before the mod relies on it.
 void logGameTarget(const char* name, bool aim, Entity& last, const Vector3& me) {
@@ -735,7 +642,6 @@ void logGameTarget(const char* name, bool aim, Entity& last, const Vector3& me) 
         ENTITY::IS_ENTITY_A_VEHICLE(e), dist(ENTITY::GET_ENTITY_COORDS(e, TRUE), me));
 }
 
-#endif
 
 // Line of sight from the camera to each candidate, by async probes (START_SHAPE_TEST_LOS_PROBE, read on later
 // frames): visible when nothing is hit, the hit is within 1 m of the point aimed at (1 m above its origin) or the hit is a vehicle or ped. Results kept 400 ms.
@@ -824,7 +730,6 @@ int sightNow(uintptr_t ptr, const Vector3& at, const Vehicle& mine, ULONGLONG no
 
 struct Cand { uintptr_t ptr; Vector3 pos; bool moving; Entity e; float score, d; };
 
-#ifdef VICEREDLINE_DEV
 // Numpad "/": what the vehicle you're in is built from, to compare one with turrets and one without: its model, the
 // mod items on it (native 0xA94B764BC661FD57) and the presets it can take (0xC16C62D9131B10A7), as Diezel reads them.
 std::string hashList(uint64_t native, const Vehicle& v) {
@@ -966,7 +871,6 @@ void spawnArmedApc() {
 // Hot reload: when a plugin in this folder changes (name, size or write time), ViceHook reloads every plugin, as Insert
 // does. Waits until the change has sat still for 1 s so a copy in progress isn't loaded half done.
 // ponytail: polls the folder every 0.5 s, FindFirstChangeNotification if that ever shows in the frame time.
-HMODULE g_self = nullptr;
 ULONGLONG asiStamp() {
     wchar_t dir[MAX_PATH];
     if (!GetModuleFileNameW(g_self, dir, MAX_PATH)) return 0;
@@ -1005,7 +909,6 @@ void hotReloadTick() {
     }
 }
 
-#endif
 
 // The Ridgway's rockets as a lock weapon. In the game's data the Lazer's and the APC's missiles are one weapon with flag 7
 // and ammo with a lock time of 0.75 s; the Ridgway's has no flag and 0 s, so its reticle went straight to red and stood still.
@@ -1013,11 +916,7 @@ void hotReloadTick() {
 // Lazer (+0x230..+0x238, meaning unknown) and the flags. Changed only if it holds what the files do, and put back afterwards.
 namespace ridgway {
 uintptr_t def = 0, base = 0, ammo = 0;  // what is changed now, 0: nothing
-#ifdef VICEREDLINE_DEV
-bool on = true;  // numpad "+", to compare
-#else
-const bool on = true;
-#endif
+bool on = true;  // numpad "+" turns it off to compare
 bool warned = false;
 struct Field { int off; uint32_t was, now; };
 const Field kFields[] = {{0x218, 0, 0x3F400000}, {0x21C, 0, 0x3E19999A}, {0x230, 0, 0x3F800000}, {0x234, 0, 0x3F800000}, {0x238, 0, 0x3F800000}};
@@ -1025,6 +924,8 @@ const Field kFields[] = {{0x218, 0, 0x3F400000}, {0x21C, 0, 0x3E19999A}, {0x230,
 // have 7, 8, 41; the Ridgway's 41 and 49. The game places the reticle on screen in 0x140B19260: with 49 in the weapon's own
 // data it is a fixed point, without it and with 7 in the vehicle weapon it follows the locked target.
 const uint32_t kFlagsWas[2] = {0u, 0x00020200u}, kFlagsNow[2] = {0x180u, 0x00000200u};
+// Its range, in the weapon's own data at +0x12C: 510 m, the Lazer's and the APC's 5000 m.
+const uint32_t kRangeWas = 0x43FF0000u, kRangeNow = 0x459C4000u;
 volatile uint32_t& u32(uintptr_t p) { return *reinterpret_cast<volatile uint32_t*>(p); }
 uintptr_t ptr(uintptr_t p) { return p ? *reinterpret_cast<const uintptr_t*>(p) : 0; }
 
@@ -1035,6 +936,7 @@ void restore() {
             for (const Field& f : kFields) if (u32(ammo + f.off) == f.now) u32(ammo + f.off) = f.was;
         for (const uintptr_t f : {def + 0x74, base + 0x348})
             if (u32(f) == kFlagsNow[0] && u32(f + 4) == kFlagsNow[1]) { u32(f) = kFlagsWas[0]; u32(f + 4) = kFlagsWas[1]; }
+        if (u32(base + 0x12C) == kRangeNow) u32(base + 0x12C) = kRangeWas;
         dlog("ridgway: weapon data put back");
     } __except (EXCEPTION_EXECUTE_HANDLER) { dlog("ridgway: weapon data gone before it could be put back"); }
     def = base = ammo = 0;
@@ -1079,11 +981,13 @@ void apply(uintptr_t ped) {
         def = w.def; base = w.base; ammo = ok ? w.ammo : 0;
         if (ammo) for (const Field& f : kFields) u32(ammo + f.off) = f.now;
         for (const uintptr_t f : {def + 0x74, base + 0x348}) { u32(f) = kFlagsNow[0]; u32(f + 4) = kFlagsNow[1]; }
-        dlog("ridgway: weapon data changed: flags in both places, lock time %s", ammo ? "0.75 s" : "NOT changed (ammo not as in the files)");
+        const bool longer = u32(base + 0x12C) == kRangeWas;
+        if (longer) u32(base + 0x12C) = kRangeNow;
+        dlog("ridgway: weapon data changed: flags in both places, lock time %s, range %s", ammo ? "0.75 s" : "NOT changed (ammo not as in the files)",
+             longer ? "5000 m" : "NOT changed (not 510 m)");
     } __except (EXCEPTION_EXECUTE_HANDLER) { if (!warned) log("ridgway: exception reading the weapon"); warned = true; }
 }
 
-#ifdef VICEREDLINE_DEV
 // Once per weapon: its flags and ammo data, to compare the Ridgway's with the Lazer's and the APC's.
 void describe(uint32_t weapon, uintptr_t ped) {
     if (!ped || !game::ready()) return;
@@ -1097,18 +1001,14 @@ void describe(uint32_t weapon, uintptr_t ped) {
             b ? *reinterpret_cast<const float*>(w.base + 0x24C) : 0.f, b ? *reinterpret_cast<const float*>(w.base + 0x250) : 0.f, w.index, w.count, w.lockClass, at(8), at(0x218), at(0x21C), at(0x228), at(0x230), at(0x234), at(0x238));
     } __except (EXCEPTION_EXECUTE_HANDLER) { log("shot info %08X: exception", weapon); }
 }
-#endif
 
 // Each frame, with the vehicle weapon you hold (0: none or on foot).
 void tick(uint32_t weapon, uintptr_t ped) {
-#ifdef VICEREDLINE_DEV
     static uint32_t was = 0;
-    if (weapon != was) { was = weapon; if (weapon) describe(weapon, ped); }
-#endif
+    if (g_dev && weapon != was) { was = weapon; if (weapon) describe(weapon, ped); }
     if (weapon == 0x33B3A657u) apply(ped); else { restore(); warned = false; }
 }
 
-#ifdef VICEREDLINE_DEV
 void toggle() {
     restore();
     on = !on;
@@ -1116,26 +1016,139 @@ void toggle() {
     showNotification(on ? "ViceRedline: Ridgway test on" : "ViceRedline: Ridgway test off");
     log("ridgway: test %s", on ? "on" : "off");
 }
-#endif
 }  // namespace ridgway
 
+// How long the missiles fly before they blow up on their own: +0x58 and +0x60 of their ammo data, 5 s for the Lazer's and the APC's
+// (one ammo) and 10 s for the Ridgway's, so far targets were never reached. Both go to 45 s in memory while you hold the weapon,
+// and back 45 s after you last did (a missile in the air may read them live). The same data serves everyone who fires that missile.
+// Seen in the game with 30 s (28/12/2026): missiles without a target were gone at 30.1 s, 4600 m away.
+namespace flight {
+const uint32_t kLong = 0x42340000u;  // 45 s
+const ULONGLONG kLongMs = 45000;
+struct Ammo { uint32_t id, was; uintptr_t at; ULONGLONG held; };
+Ammo ammos[] = {{0xF0C7CF36u, 0x40A00000u, 0, 0}, {0x454EA14Bu, 0x41200000u, 0, 0}};
+
+void put(Ammo& a, uint32_t from, uint32_t to) {
+    __try {
+        if (ridgway::u32(a.at + 8) == a.id)
+            for (const int off : {0x58, 0x60}) if (ridgway::u32(a.at + off) == from) ridgway::u32(a.at + off) = to;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+void restore(ULONGLONG unusedFor, ULONGLONG now) {
+    for (Ammo& a : ammos)
+        if (a.at && now - a.held >= unusedFor) { put(a, kLong, a.was); a.at = 0; dlog("flight: %08X back to its own flight time", a.id); }
+}
+uintptr_t ammoOf(uintptr_t ped, uint32_t& id) {
+    __try {
+        const ridgway::Weapon w = ridgway::find(ped);
+        if (!w.lockClass || !w.ammo) return 0;
+        id = ridgway::u32(w.ammo + 8);
+        return w.ammo;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+// The APC's missiles leave as fast as the locked target asks for (+0x78, read at launch: 0x143B0D3C1), the game's own 70 m/s being the
+// least. In the air they do a bit over twice that: 155 m/s on average from 70, 408 from 200, which was too fast to turn into near
+// aircraft (28/12/2026). The Lazer fires the same ammo, so this stays on only while you are in the APC.
+const uint32_t kLaunchWas = 0x428C0000u;                // 70 m/s
+const float kLaunchMin = 70.f, kLaunchMax = 140.f;      // m/s: about 155 and 300 in the air
+const float kInAir = 2.1f;                              // speed in the air / launch speed
+const float kArrive = 8.f;                              // s: the flight time aimed for, between those two
+uintptr_t fastAt = 0;        // the APC's ammo while the mod sets its launch speed
+float launch = kLaunchMin;   // what is in there now
+
+// away: how fast the target gets farther, m/s; one coming at you needs no less than the distance asks for.
+float launchFor(float d, float away) {
+    return (std::min)((std::max)((d / kArrive + (std::max)(away, 0.f)) / kInAir, kLaunchMin), kLaunchMax);
+}
+void setLaunch(float v) {
+    if (!fastAt || v == launch) return;
+    __try {
+        volatile float& f = *reinterpret_cast<volatile float*>(fastAt + 0x78);
+        if (f == launch) f = v;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    launch = v;
+}
+void speed(uintptr_t at) {  // the ammo to take over, 0: back to the game's own speed
+    if (at == fastAt) return;
+    setLaunch(kLaunchMin);
+    fastAt = 0;
+    __try { if (at && ridgway::u32(at + 0x78) == kLaunchWas) fastAt = at; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+void aim(uintptr_t target, float d, ULONGLONG now) {  // every tick, so the speed is right whenever you fire
+    static uintptr_t was = 0;
+    static float wasD = 0.f, away = 0.f;
+    static ULONGLONG wasAt = 0;
+    if (!target) { was = 0; setLaunch(kLaunchMin); return; }
+    if (target != was) { was = target; wasD = d; wasAt = now; away = 0.f; }
+    else if (now - wasAt >= 250) { away = (d - wasD) * 1000.f / float(now - wasAt); wasD = d; wasAt = now; }
+    setLaunch(launchFor(d, away));
+}
+void tick(uintptr_t ped, bool apc, ULONGLONG now) {
+    static ULONGLONG next = 0;
+    if (!apc) speed(0);
+    if (now < next || !ped || !game::ready()) return;
+    next = now + 250;
+    uint32_t id = 0;
+    const uintptr_t at = ammoOf(ped, id);
+    if (apc && at && id == ammos[0].id) speed(at);
+    for (Ammo& a : ammos) {
+        if (!at || a.id != id) continue;
+        if (a.at != at) { a.at = at; put(a, a.was, kLong); dlog("flight: %08X now flies %.0f / %.0f s", id, game::read<float>(at + 0x58), game::read<float>(at + 0x60)); }
+        a.held = now;
+    }
+}
+
+// Dev log: every projectile in the game's pool ([0x1499AAF70], laid out as the vehicles' one; entity handle at +0x2C, matrix at
+// [+8] & ~15), from the frame it appears to the one it is gone: how long and how far it flew and how near the lock it ended.
+struct Shot { uint32_t handle; ULONGLONG born; Vector3 from, last; float nearest; };
+Shot shots[64];
+bool projectile(uint32_t i, uint32_t& handle, Vector3& pos, uint32_t& cap) {
+    __try {
+        const uintptr_t p = *game::at<const uintptr_t*>(0x99AAF70);
+        if (!p) { cap = 0; return false; }
+        const uintptr_t store = ridgway::ptr(p), flags = ridgway::ptr(p + 0x28);
+        const uint32_t mask = ridgway::u32(p + 0x30);
+        cap = ridgway::u32(p + 0xC);
+        if (i >= cap || !store || (ridgway::u32(flags + i * 4ull) & mask) != mask) return false;
+        const uintptr_t slot = store + uint64_t(i) * ridgway::u32(p + 8), m = ridgway::ptr(slot + 8) & ~uintptr_t(15);
+        handle = ridgway::u32(slot + 0x2C);
+        if (!m) return false;
+        const float* f = reinterpret_cast<const float*>(m + 0x70);
+        const int16_t* tile = reinterpret_cast<const int16_t*>(m + 0x7C);  // x and y have a coarse part here (0x144DC3790)
+        pos.x = f[0] + tile[0] * 32.0f; pos.y = f[1] + tile[1] * 32.0f; pos.z = f[2];
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { cap = 0; return false; }
+}
+void watch(ULONGLONG now, const Vector3* target) {
+    if (!game::ready()) return;
+    uint32_t cap = 64;
+    for (uint32_t i = 0; i < 64; ++i) {
+        uint32_t h = 0;
+        Vector3 pos{};
+        const bool here = i < cap && projectile(i, h, pos, cap);
+        Shot& s = shots[i];
+        if (s.handle && (!here || h != s.handle)) {
+            if (dist(s.from, s.last) > 10.f) log("missile: gone after %.2f s, %.0f m from where it started, %.0f m from the lock (nearest %.0f m)", float(now - s.born) / 1000.f, dist(s.from, s.last), target ? dist(s.last, *target) : -1.f, s.nearest < 1e8f ? s.nearest : -1.f);
+            s.handle = 0;
+        }
+        if (here && !s.handle) s = Shot{h, now, pos, pos, 1e9f};
+        if (here) { s.last = pos; if (target) s.nearest = (std::min)(s.nearest, dist(pos, *target)); }
+    }
+}
+}  // namespace flight
+
 void scriptMain() {
-#ifdef VICEREDLINE_DEV
-    log("ready " VERSION " (dev build, diagnostics on)");
+    g_dev = devFileHere();
+    log(g_dev ? "ready " VERSION " (phk.dev found: test keys, diagnostics and hot reload on)" : "ready " VERSION);
     wchar_t flag[4];
-    if (GetEnvironmentVariableW(L"VICEREDLINE_RELOADED", flag, 4)) {
+    if (g_dev && GetEnvironmentVariableW(L"VICEREDLINE_RELOADED", flag, 4)) {
         SetEnvironmentVariableW(L"VICEREDLINE_RELOADED", nullptr);
         showNotification("ViceRedline: plugins reloaded");
     }
-#else
-    log("ready " VERSION);
-#endif
     if (getGameVersion() == 1794606036u) support::join("ViceRedline", VERSION);
     std::vector<Entity> around;
     Entity target{};  // the old scan's pick
-#ifdef VICEREDLINE_DEV
     Entity gameLock{}, gameAim{};
-#endif
     uintptr_t picked = 0;                    // the vehicle locked, as a pointer (0: none)
     uintptr_t lastAimed = 0;
     float pickedAt = 0.f;
@@ -1158,29 +1171,32 @@ void scriptMain() {
     for (;;) {
         WAIT(0);
         support::tick();
-#ifdef VICEREDLINE_DEV
-        hotReloadTick();
-        static bool lazerKey = false, apcKey = false, dumpKey = false;
-        const bool dumpDown = (GetAsyncKeyState(VK_DIVIDE) & 0x8000) != 0;
-        if (dumpDown && !dumpKey) dumpVehicle("numpad /");
-        dumpKey = dumpDown;
-        const bool lazerDown = (GetAsyncKeyState(VK_SUBTRACT) & 0x8000) != 0, apcDown = (GetAsyncKeyState(VK_MULTIPLY) & 0x8000) != 0;
-        if (lazerDown && !lazerKey) {
-            if (GetAsyncKeyState(VK_CONTROL) & 0x8000) spawnForTest("lazer", kLazerModel, 400.f, 0.f, 80.f, 0);
-            else spawnForTest("ridgway", kRidgwayModel, 0.5f, 8.f, 0.f, 0);  // comes with its weapon, no preset needed
+        if (g_dev) {
+            hotReloadTick();
+            static bool lazerKey = false, apcKey = false, dumpKey = false;
+            const bool dumpDown = (GetAsyncKeyState(VK_DIVIDE) & 0x8000) != 0;
+            if (dumpDown && !dumpKey) dumpVehicle("numpad /");
+            dumpKey = dumpDown;
+            const bool lazerDown = (GetAsyncKeyState(VK_SUBTRACT) & 0x8000) != 0, apcDown = (GetAsyncKeyState(VK_MULTIPLY) & 0x8000) != 0;
+            if (lazerDown && !lazerKey) {
+                if (GetAsyncKeyState(VK_CONTROL) & 0x8000) spawnForTest("lazer", kLazerModel, 400.f, 0.f, 80.f, 0);
+                else spawnForTest("ridgway", kRidgwayModel, 0.5f, 8.f, 0.f, 0);  // comes with its weapon, no preset needed
+            }
+            if (apcDown && !apcKey) { picked = 0; handTargetToGame(0); spawnArmedApc(); }
+            lazerKey = lazerDown;
+            apcKey = apcDown;
+            static bool toggleKey = false;
+            const bool toggleDown = (GetAsyncKeyState(VK_ADD) & 0x8000) != 0;
+            if (toggleDown && !toggleKey) ridgway::toggle();
+            toggleKey = toggleDown;
         }
-        if (apcDown && !apcKey) { picked = 0; handTargetToGame(0); spawnArmedApc(); }
-        lazerKey = lazerDown;
-        apcKey = apcDown;
-        static bool toggleKey = false;
-        const bool toggleDown = (GetAsyncKeyState(VK_ADD) & 0x8000) != 0;
-        if (toggleDown && !toggleKey) ridgway::toggle();
-        toggleKey = toggleDown;
-#endif
         const ULONGLONG now = GetTickCount64();
         const Ped me = PLAYER::PLAYER_PED_ID();
         if (!ENTITY::DOES_ENTITY_EXIST(me) || !PED::IS_PED_IN_ANY_VEHICLE(me, FALSE, FALSE, FALSE)) {
             ridgway::restore();
+            flight::speed(0);
+            flight::restore(flight::kLongMs, now);
+            if (g_dev) flight::watch(now, nullptr);
             picked = 0;
             handTargetToGame(0);
             continue;
@@ -1189,14 +1205,20 @@ void scriptMain() {
         if (!ENTITY::DOES_ENTITY_EXIST(car) || !game::ready()) continue;
         const uint32_t weapon = vehicleWeapon(me);
         ridgway::tick(weapon, game::pointerOf(me));
+        flight::tick(game::pointerOf(me), modelOf(car) == kApcModel, now);
+        flight::restore(flight::kLongMs, now);
+        if (g_dev) {
+            Vector3 p{};
+            flight::watch(now, picked && game::posOf(picked, p) ? &p : nullptr);
+        }
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
         float fov = CAM::GET_GAMEPLAY_CAM_FOV();
         if (!(fov > 10.f && fov < 120.f)) fov = 50.f;
         const float tanHalf = std::tan(fov * 0.5f * 0.0174533f);
         const uint64_t carModel = modelOf(car);
         const bool inApc = carModel == kApcModel || carModel == kRidgwayModel;  // short-range turret vehicles
-#ifdef VICEREDLINE_DEV
-        if (now - said >= 3000) {
+        const float reach = inApc ? kAirRange : kRange;
+        if (g_dev && now - said >= 3000) {
             said = now;
             log("vehicle %016llX weapon %08X in the air %d, pool %d, vehicles walked %d, locked %d at %.0f m, wanted %d, "
                 "worst scan %.1f ms, worst pool check %.1f ms, empty skipped %d, wrecks skipped %d, hidden skipped %d, switches %d, probes %d (seen %d, hidden %d, timed out %d, 0-status frames %d)",
@@ -1216,13 +1238,11 @@ void scriptMain() {
             emptySkipped = wrecksSkipped = hiddenSkipped = switches = 0;
             probeStarted = probeSeen = probeHidden = probeTimedOut = probeZero = 0;
         }
-        logGameTarget("lock", false, gameLock, at);
-        logGameTarget("aim", true, gameAim, at);
-#endif
+        if (g_dev) {
+            logGameTarget("lock", false, gameLock, at);
+            logGameTarget("aim", true, gameAim, at);
+        }
         pollProbes(now);
-#ifdef VICEREDLINE_DEV
-        watch::tick(now);
-#endif
         if (!locksFrom(carModel)) { picked = 0; handTargetToGame(0); continue; }
         if (now - scanned >= kScanEvery) {
             scanned = now;
@@ -1236,10 +1256,10 @@ void scriptMain() {
                         others.push_back({game::pointerOf(e), ENTITY::GET_ENTITY_COORDS(e, TRUE)});
                 game::checkPool(own, at, others);
             }
-#ifdef VICEREDLINE_DEV
-            game::calibDriver(own, game::pointerOf(me));
-            game::calibDriver(own, handleOf(game::pointerOf(me)));
-#endif
+            if (g_dev) {
+                game::calibDriver(own, game::pointerOf(me));
+                game::calibDriver(own, handleOf(game::pointerOf(me)));
+            }
             QueryPerformanceCounter(&t1);
             QueryPerformanceFrequency(&hz);
             const float checkMs = float(t1.QuadPart - t0.QuadPart) * 1000.f / float(hz.QuadPart);
@@ -1259,17 +1279,17 @@ void scriptMain() {
                 lastAimed = aimed;
                 Vector3 p{};
                 Spot sp{};
-                if (aimed && game::posOf(aimed, p) && spotOf(p, at, sp)) dlog("game candidate: %.0f m, %.2f of the screen from the middle (cheb), picked %d", dist(p, at), sp.cheb, picked == aimed);
+                if (aimed && game::posOf(aimed, p) && spotOf(p, at, sp, reach)) dlog("game candidate: %.0f m, %.2f of the screen from the middle (cheb), picked %d", dist(p, at), sp.cheb, picked == aimed);
                 else if (aimed) dlog("game candidate: off screen or unreadable");
             }
             const auto consider = [&](uintptr_t ptr, const Vector3& pos, bool moving, const Entity& e, float closing) {
                 Spot sp;
                 const float d = dist(pos, at);
                 const float leave = inApc && d < kHoldNear ? kLeaveNear : kLeave;
-                if (!spotOf(pos, at, sp) || sp.cheb > (ptr == aimed ? kCandidateEnter : ptr == was ? leave : kEnter)) return;
-                if (inApc && d > (ptr == was ? kApcLeave : kApcRange)) return;  // in the APC: only near ones
+                if (!spotOf(pos, at, sp, reach) || sp.cheb > (ptr == aimed ? kCandidateEnter : ptr == was ? leave : kEnter)) return;
+                if (inApc && d > (ptr == was ? kApcLeave : kApcRange) && !aircraft(ptr)) return;  // spotOf already stops at reach
                 const float size = (std::max)(kBodyRadius / ((std::max)(d, 1.f) * tanHalf), kMinSize);
-                float score = sp.off / size + kNearWeight * d / kRange;
+                float score = sp.off / size + kNearWeight * (std::min)(d, kRange) / kRange;
                 if (inApc && closing > 0.f) score *= 1.f - kApproachBonus * (std::min)(closing / kApproachFull, 1.f);  // a threat
                 if (ptr == aimed) score *= kCandidateBonus;  // the game's own candidate: where you aim
                 if (ptr == was) score *= 0.5f;  // the current lock is sticky
@@ -1318,14 +1338,10 @@ void scriptMain() {
                     if (!nearOut || c.d < nearOut) { nearOut = c.d; nearWhy = why; }
                     if (mine) { wasWhy = why; wasSeen = true; }
                 };
-#ifdef VICEREDLINE_DEV
                 occFar = c.d > 150.f;
                 occDist = c.d;
-#endif
                 const bool seatCount = c.moving || occupied(c.ptr);
-#ifdef VICEREDLINE_DEV
-                game::sampleDriver(c.ptr, c.moving, seatCount, c.d > 150.f);
-#endif
+                if (g_dev) game::sampleDriver(c.ptr, c.moving, seatCount, c.d > 150.f);
                 if (!seatCount) { ++emptySkipped; out("empty"); continue; }
                 if (healthOf(c.ptr) < kMinHealth) { ++wrecksSkipped; out("wreck"); continue; }
                 ++tested;
@@ -1338,6 +1354,10 @@ void scriptMain() {
             if (was && picked != was && wasGood && picked) {
                 if (rival != picked) { rival = picked; rivalSince = now; }
                 if (now - rivalSince < kSwitchAfter) { picked = was; target = wasTarget; }
+            }
+            if (picked && picked != was) {
+                Vector3 p{};
+                if (game::posOf(picked, p)) dlog("lock: vehicle type %d%s at %.0f m", typeOf(picked), aircraft(picked) ? " (aircraft)" : "", dist(p, at));
             }
             if (picked == was) { if (wasGood) rival = 0; } else {
                 rival = 0;
@@ -1360,10 +1380,11 @@ void scriptMain() {
                                            : ENTITY::DOES_ENTITY_EXIST(target) && (pos = ENTITY::GET_ENTITY_COORDS(target, TRUE), true);
             Spot sp{};
             if (!here || healthOf(picked) < kMinHealth) { dlog("drop: lock wrecked or gone"); picked = 0; }
-            else if (!spotOf(pos, at, sp) || sp.cheb > kLeave) { dlog("drop: lock left the view"); picked = 0; }
-            else if (inApc && dist(pos, at) > kApcLeave) { dlog("drop: too far for this vehicle"); picked = 0; }
+            else if (!spotOf(pos, at, sp, reach) || sp.cheb > kLeave) { dlog("drop: lock left the view"); picked = 0; }
+            else if (inApc && dist(pos, at) > kApcLeave && !aircraft(picked)) { dlog("drop: too far for this vehicle"); picked = 0; }
             else targetDist = pickedAt = dist(pos, at);
         }
+        flight::aim(picked, pickedAt, now);
         handTargetToGame(picked);
         {  // red (locked): the game's locked tone, once per lock
             static int lastState = 3;
@@ -1373,8 +1394,8 @@ void scriptMain() {
         }
 
         const bool shooting = PED::IS_PED_SHOOTING(me) != FALSE;
-        if (shooting && !fireWas) dlog("fire: weapon %08X, mod target %d at %.0f m, health %.0f, reticle state %d", weapon,
-                                      picked != 0, pickedAt, picked ? healthOf(picked) : 0.f, reticleState());
+        if (shooting && !fireWas) dlog("fire: weapon %08X, mod target %d at %.0f m, health %.0f, reticle state %d, launch speed %.0f m/s", weapon,
+                                      picked != 0, pickedAt, picked ? healthOf(picked) : 0.f, reticleState(), flight::fastAt ? flight::launch : -1.f);
         fireWas = shooting;
     }
 }
@@ -1384,12 +1405,15 @@ void scriptMain() {
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(module);
-#ifdef VICEREDLINE_DEV
         g_self = module;
-#endif
         scriptRegister(module, scriptMain);
     } else if (reason == DLL_PROCESS_DETACH) {
-        if (!exiting) ridgway::restore();  // unloaded with the game running: the next copy expects the game's own data
+        if (!exiting) {  // unloaded with the game running: the next copy expects the game's own data and code
+            ridgway::restore();
+            flight::speed(0);
+            flight::restore(0, GetTickCount64());
+            game::holdKeep(false);
+        }
         scriptUnregister(module);
     }
     return TRUE;
