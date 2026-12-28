@@ -1093,17 +1093,19 @@ uintptr_t ammoOf(uintptr_t ped, uint32_t& id) {
 // least. In the air they do a bit over twice that: 155 m/s on average from 70, 408 from 200, which was too fast to turn into near
 // aircraft (28/12/2026). The Lazer fires the same ammo, so this stays on only while you are in the APC.
 const uint32_t kLaunchWas = 0x428C0000u;                // 70 m/s
-const float kLaunchMin = 70.f, kLaunchMax = 300.f;      // m/s: about 155 and 600 in the air
+const float kLaunchMin = 70.f, kLaunchMax = 650.f;      // m/s
 const float kLaunchAir = 100.f;                         // m/s: the least against aircraft
-const float kInAir = 2.1f;                              // speed in the air / launch speed
-const float kArrive = 5.f;                              // s: the flight time aimed for, between those two
+const float kInAir = 2.1f;                              // speed in the air / launch speed, up to about
+const float kAirMost = 600.f;                           // m/s: a launch at 500 went no faster than this on average
+const float kArrive = 4.f;                              // s: the flight time aimed for, between those two
+const float kFar = 2000.f, kFarBoost = 0.25f;           // m, and m/s in the air more for each metre past it: room enough to turn
 uintptr_t fastAt = 0;        // the APC's ammo while the mod sets its launch speed
 float launch = kLaunchMin;   // what is in there now
 float away = 0.f;            // how fast the locked target gets farther, m/s
 
 // A target coming at you needs no less than the distance asks for.
 float launchFor(float d, float leaving, bool air) {
-    return (std::min)((std::max)((d / kArrive + (std::max)(leaving, 0.f)) / kInAir, air ? kLaunchAir : kLaunchMin), kLaunchMax);
+    return (std::min)((std::max)((d / kArrive + (std::max)(d - kFar, 0.f) * kFarBoost + (std::max)(leaving, 0.f)) / kInAir, air ? kLaunchAir : kLaunchMin), kLaunchMax);
 }
 void setLaunch(float v) {
     if (!fastAt || v == launch) return;
@@ -1197,7 +1199,7 @@ void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t ta
         if (s.close && !s.mine) {  // the loaded ones are in the pool too, and move with the vehicle
             s.target = targetHandle;
             s.mine = car && dist(pos, *car) > 25.f && lastFired && now - lastFired < 3000;
-            if (s.mine && fastAt) s.expect = launch * kInAir - away;
+            if (s.mine && fastAt) s.expect = (std::min)(launch * kInAir, kAirMost) - away;
         }
         if (!s.mine || !target || !targetHandle || s.target != targetHandle) continue;
         const float d = dist(pos, *target);
@@ -1255,16 +1257,17 @@ void scriptMain() {
     std::vector<Cand> cands;
     bool fireWas = false;
     ULONGLONG scanned = 0, said = 0;
-    ULONGLONG play = 1, frameAt = 0;  // ms of play: the script stops while the game is paused, the PC's clock does not
+    ULONGLONG play = 1;  // ms of play, from the game's own timer: the PC's clock goes on while the game is paused
+    int timerWas = 0;
     for (;;) {
         WAIT(0);
         support::tick();
         {
-            const ULONGLONG t = GetTickCount64();
-            if (frameAt) play += (std::min)(t - frameAt, 100ull);
-            frameAt = t;
+            const int t = MISC::GET_GAME_TIMER();
+            if (timerWas && t > timerWas) play += (std::min)(t - timerWas, 1000);
+            timerWas = t;
         }
-        const bool draw = drawAllowed(frameAt);
+        const bool draw = drawAllowed(GetTickCount64());
         if (g_dev) {
             hotReloadTick();
             static bool lazerKey = false, apcKey = false, dumpKey = false;
