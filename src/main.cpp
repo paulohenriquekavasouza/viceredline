@@ -1154,11 +1154,13 @@ struct Shot {
     uint32_t target;       // the handle of what was locked as it left, 0: nothing
     float sampleD, closing;  // its distance to the target at sampleAt, and how fast that shrinks (m/s, < 0: not known yet)
     ULONGLONG sampleAt;
+    float cruise;            // the speed to keep up, 0: the game's own flight
+    ULONGLONG told;
     float expect;            // the closing speed it should get to, 0: not known (only the APC's launch speed is ours)
 };
 Shot shots[256];
 ULONGLONG lastFired = 0;
-bool projectile(uint32_t i, uint32_t& handle, Vector3& pos, uint32_t& cap) {
+bool projectile(uint32_t i, uint32_t& handle, uintptr_t& entity, Vector3& pos, uint32_t& cap) {
     __try {
         const uintptr_t p = *game::at<const uintptr_t*>(0x99AAF70);
         if (!p) { cap = 0; return false; }
@@ -1169,20 +1171,58 @@ bool projectile(uint32_t i, uint32_t& handle, Vector3& pos, uint32_t& cap) {
         const uintptr_t slot = store + uint64_t(i) * ridgway::u32(p + 8), m = ridgway::ptr(slot + 8) & ~uintptr_t(15);
         handle = ridgway::u32(slot + 0x2C);
         if (!m) return false;
+        entity = m;
         const float* f = reinterpret_cast<const float*>(m + 0x70);
         const int16_t* tile = reinterpret_cast<const int16_t*>(m + 0x7C);  // x and y have a coarse part here (0x144DC3790)
         pos.x = f[0] + tile[0] * 32.0f; pos.y = f[1] + tile[1] * 32.0f; pos.z = f[2];
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { cap = 0; return false; }
 }
+// Past kVeryFar the launch speed is not enough: a missile slows down on the way (610 m/s on average over 7 s, 350 over 34 s,
+// 28/12/2026) and whatever sets its speed is held to the top speed of its physics object (0x1401E49D0). So for those the mod raises
+// that top speed, as SET_ENTITY_MAX_SPEED does (0x142751180), and keeps the speed up as SET_ENTITY_VELOCITY does (0x1401E3B80 on the
+// part 0x144DD11E0 finds, as the launch itself). Only how fast it goes: where it heads stays with the game's own homing.
+const float kVeryFar = 5000.f, kFarGrow = 2500.f;     // m: from there the speed grows e times every kFarGrow
+const float kCruise = 600.f, kCruiseMost = 2000.f;    // m/s: at kVeryFar, and the most (about 8 km)
+float cruiseFor(float d) { return d <= kVeryFar ? 0.f : (std::min)(kCruise * std::exp((d - kVeryFar) / kFarGrow), kCruiseMost); }
+float g_top = 0.f;  // the top speed the game gave the missiles, 0: not seen yet
+
+// want 0: only back to the game's own top speed. Returns the speed it had, < 0: unreadable.
+float keepSpeed(uintptr_t entity, float want, float& top) {
+    __try {
+        const uintptr_t inst = ridgway::ptr(entity + 0x38), body = inst ? ridgway::ptr(inst + 8) : 0;
+        const uintptr_t part = game::at<uintptr_t (*)(uint32_t)>(0x4DD11E0)(ridgway::u32(entity + 0x9C));
+        if (!body || !part) return -1.f;
+        top = *reinterpret_cast<const volatile float*>(body + 0x64);
+        if (g_top <= 0.f) g_top = top;
+        const float ceiling = want > 0.f ? (std::max)(kCruiseMost * 1.1f, g_top) : g_top;
+        if (std::fabs(top - ceiling) > 1.f) {
+            if (want <= 0.f && top < ceiling) return -1.f;
+            game::at<void (*)(uintptr_t, uintptr_t, float)>(0x2751180)(ridgway::ptr(entity + 0x20), inst, ceiling);
+        } else if (want <= 0.f) return -1.f;
+        alignas(16) float v[4] = {};
+        game::at<void (*)(uintptr_t, float*)>(0x4E40A00)(part, v);
+        const float is = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (!(is > 20.f && is < 10000.f)) return -1.f;
+        const float to = want > 0.f ? want : (std::min)(is, g_top);
+        if (std::fabs(is - to) > to * 0.03f) {
+            for (int i = 0; i < 3; ++i) v[i] *= to / is;
+            v[3] = 0.f;
+            game::at<void (*)(uintptr_t, float*)>(0x1E3B80)(part, v);
+        }
+        return is;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return -1.f; }
+}
+
 // Every frame. car: yours, target / targetHandle: the lock (null, 0: none). now leaves out the time spent paused.
-void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t targetHandle) {
+void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t targetHandle, bool targetIsAir) {
     if (!game::ready()) return;
     uint32_t cap = 256;
     for (uint32_t i = 0; i < 256; ++i) {
         uint32_t h = 0;
+        uintptr_t entity = 0;
         Vector3 pos{};
-        const bool here = i < cap && projectile(i, h, pos, cap);
+        const bool here = i < cap && projectile(i, h, entity, pos, cap);
         Shot& s = shots[i];
         if (s.handle && (!here || h != s.handle)) {
             if (dist(s.from, s.last) > 10.f) dlog("missile: gone after %.2f s, %.0f m from where it started, %.0f m from the lock (nearest %.0f m)%s", float(now - s.born) / 1000.f, dist(s.from, s.last), target ? dist(s.last, *target) : -1.f, s.nearest < 1e8f ? s.nearest : -1.f, s.mine ? ", yours" : "");
@@ -1199,7 +1239,22 @@ void watch(ULONGLONG now, const Vector3* car, const Vector3* target, uint32_t ta
         if (s.close && !s.mine) {  // the loaded ones are in the pool too, and move with the vehicle
             s.target = targetHandle;
             s.mine = car && dist(pos, *car) > 25.f && lastFired && now - lastFired < 3000;
-            if (s.mine && fastAt) s.expect = (std::min)(launch * kInAir, kAirMost) - away;
+            if (s.mine) {
+                if (fastAt) s.expect = (std::min)(launch * kInAir, kAirMost) - away;
+                if (targetIsAir && target) s.cruise = cruiseFor(dist(pos, *target));
+                if (s.cruise > 0.f) s.expect = s.cruise - away;
+                float top = 0.f;
+                if (s.cruise <= 0.f && g_top > 0.f) keepSpeed(entity, 0.f, top);  // a far one may have left the top speed raised
+            }
+        }
+        if (s.cruise > 0.f) {
+            const bool same = target && targetHandle && s.target == targetHandle;
+            const float left = same ? dist(pos, *target) : s.sampleD;
+            // slower again in the last stretch, to be able to turn into it
+            const float want = (std::min)(s.cruise, (std::max)(left * 0.6f, kCruise));
+            float top = 0.f;
+            const float is = keepSpeed(entity, want, top);
+            if (g_dev && now - s.told >= 500) { s.told = now; log("missile: flew at %.0f m/s, wanted %.0f, top speed %.0f (the game's %.0f), %.0f m to go", is, want, top, g_top, left); }
         }
         if (!s.mine || !target || !targetHandle || s.target != targetHandle) continue;
         const float d = dist(pos, *target);
@@ -1289,7 +1344,7 @@ void scriptMain() {
             ridgway::restore();
             flight::speed(0);
             flight::restore(flight::kLongMs, now);
-            flight::watch(play, nullptr, nullptr, 0);
+            flight::watch(play, nullptr, nullptr, 0, false);
             g_modeKey = false;  // on foot the key does nothing, now or later
             picked = 0;
             handTargetToGame(0);
@@ -1305,7 +1360,7 @@ void scriptMain() {
         {
             Vector3 p{};
             const bool on = picked && (!game::poolOk || game::alive(picked)) && game::posOf(picked, p);
-            flight::watch(play, &at, on ? &p : nullptr, on ? handleOf(picked) : 0);
+            flight::watch(play, &at, on ? &p : nullptr, on ? handleOf(picked) : 0, on && aircraft(picked));
         }
         float fov = CAM::GET_GAMEPLAY_CAM_FOV();
         if (!(fov > 10.f && fov < 120.f)) fov = 50.f;
