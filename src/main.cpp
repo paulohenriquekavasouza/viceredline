@@ -38,7 +38,8 @@ const float kAirRange = 8000.f;  // m: the Ridgway against aircraft, as an anti-
 // ViceAntiAircraft locks aircraft from the APC and knows of nothing else. With it loaded this mod decides there whether the lock goes to
 // a ground vehicle, which it locks itself, or to an aircraft, which it leaves to the other. The game has one lock for both. Each says how
 // it stands in a variable of the game's process, taken back as it unloads: "0" the lock is not its own; "1" it is, or for this mod, it is
-// to be; "2", ViceAntiAircraft's alone: its zoom or its missile's view is open. This mod takes the lock once the other says "0".
+// to be; "2" and "3", ViceAntiAircraft's alone: its zoom or its missile's view is open, and its lock is switched off. This mod takes the
+// lock once the other says neither "1" nor "2".
 wchar_t antiAircraft() {  // what ViceAntiAircraft says, 0: not loaded
     wchar_t v[4];
     return GetEnvironmentVariableW(L"VICEANTIAIRCRAFT", v, 4) ? v[0] : 0;
@@ -1427,6 +1428,7 @@ void scriptMain() {
         const bool groundOnly = airLeft && g_mode == kGround;
         const auto takes = [&](uintptr_t ptr) {
             if (carModel == kApcModel && !modeTakes(aircraft(ptr))) return false;
+            if (other == L'3' && aircraft(ptr)) return false;  // nobody would lock it, and it would keep a car from being chosen
             return other != L'2' || groundOnly;  // the zoom is on an aircraft: nothing takes the lock from it
         };
         if (now - scanned >= kScanEvery) {
