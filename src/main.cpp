@@ -35,12 +35,12 @@ const uint64_t kLazerModel = 0x6C0088BE0B1440A1ull;
 const float kApcRange = 250.f;    // m
 const float kApcLeave = 300.f;    // m
 const float kAirRange = 8000.f;  // m: the Ridgway against aircraft, as an anti-air vehicle (a missile was seen flying 10 km)
-// ViceSentry locks aircraft from the APC. The game has one lock for both mods. Each says how it stands in a variable of the game's
-// process, taken back as it unloads: "1" the lock is its own, "0" it is not. In the APC ViceSentry decides which of the two has it.
+// ViceAntiAircraft locks aircraft from the APC. The game has one lock for both mods. Each says how it stands in a variable of the game's
+// process, taken back as it unloads: "1" the lock is its own, "0" it is not. In the APC ViceAntiAircraft decides which of the two has it.
 // Neither takes it before the other has let go.
-wchar_t sentry() {  // what ViceSentry says, 0: not loaded
+wchar_t antiAircraft() {  // what ViceAntiAircraft says, 0: not loaded
     wchar_t v[4];
-    return GetEnvironmentVariableW(L"VICESENTRY", v, 4) ? v[0] : 0;
+    return GetEnvironmentVariableW(L"VICEANTIAIRCRAFT", v, 4) ? v[0] : 0;
 }
 void say(bool mine) {
     static int said = -1;
@@ -50,10 +50,10 @@ void say(bool mine) {
 }
 // The only vehicles the mod locks from. The game shows its reticle for any vehicle weapon once it has a target, so without
 // this the Pumper's (firetruk2) water cannon locked too.
-// The APC has other weapons too: only its missile turret locks, and not while ViceSentry has the lock.
+// The APC has other weapons too: only its missile turret locks, and not while ViceAntiAircraft has the lock.
 const uint32_t kApcMissiles = 0x153CA05Fu;
 bool locksFrom(uint64_t model, uint32_t weapon) {
-    return model == kApcModel ? weapon == kApcMissiles && sentry() != L'1' : model == kLazerModel || model == kRidgwayModel;
+    return model == kApcModel ? weapon == kApcMissiles && antiAircraft() != L'1' : model == kLazerModel || model == kRidgwayModel;
 }
 // Smarter turret vehicles (APC, Ridgway): a vehicle driving at you is a threat and ranks up to kApproachBonus better (full
 // bonus at kApproachFull m/s of closing speed), and a lock within kHoldNear m stays until it is past kLeaveNear of the screen (the
@@ -386,7 +386,7 @@ const Patch kTimerSearch = {0xD77708, {0x00, 0x00, 0xA8, 0x20, 0x75, 0x26, 0xA8,
 const Patch kTimerAim = {0x9556B8, {0x0F, 0x85, 0x51, 0xFE, 0xFF, 0xFF, 0xC5, 0xFA},
                                    {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00, 0xC5, 0xFA}};
 
-// ViceSentry changes the same code while it has a lock, and changing vehicles can have both at it for a frame. So the code itself is
+// ViceAntiAircraft changes the same code while it has a lock, and changing vehicles can have both at it for a frame. So the code itself is
 // looked at every tick: a change that is there already is not taken over, one that is gone is made again.
 void holdKeep(bool on) {
     static struct { const Patch& p; bool held, broken; } all[] = {{kKeep}, {kClear}, {kTimerSearch}, {kTimerAim}};
@@ -725,11 +725,11 @@ void reticleLock(uintptr_t want) {
     }
 }
 
-// The vehicle (pointer) the reticle locks, 0: none. Whether the lock is there: it waits until ViceSentry has let go of its own.
+// The vehicle (pointer) the reticle locks, 0: none. Whether the lock is there: it waits until ViceAntiAircraft has let go of its own.
 bool handTargetToGame(uintptr_t want) {
     if (!game::ready()) return false;
     // ponytail: 0x142C2FA90's patch (holdCamera) went on in 0.9.0 and the camera still turned, so it stays off.
-    const bool take = want && sentry() != L'1';
+    const bool take = want && antiAircraft() != L'1';
     reticleLock(take ? want : 0);
     say(take);
     return take;
@@ -880,7 +880,7 @@ void dumpVehicle(const char* why) {
 }
 
 // Test helpers: numpad "-" puts you in a new Ridgway 8 m ahead; Ctrl + numpad "-" in a new Lazer (key 0x6C0088BE0B1440A1, as Diezel logs it) 400 m above where you
-// are, already flying. The APC's own is in ViceSentry (numpad "*").
+// are, already flying. The APC's own is in ViceAntiAircraft (numpad "*").
 // Your old vehicle stays where it was.
 void spawnForTest(const char* name, uint64_t key, float up, float ahead, float speed, uint32_t preset) {
     const Ped me = PLAYER::PLAYER_PED_ID();
@@ -1060,8 +1060,8 @@ void tick(uint32_t weapon, uintptr_t ped) {
 // How long the missiles fly before they blow up on their own: +0x58 and +0x60 of their ammo data, 5 s for the Lazer's and the APC's
 // (one ammo) and 10 s for the Ridgway's, so far targets were never reached. Both go to 45 s in memory while you hold the weapon,
 // and back 45 s after you last did (a missile in the air may read them live). The same data serves everyone who fires that missile.
-// Not for the APC, which has the published 1.0.3's plain lock here. ViceSentry does the same with the ammo it shares with the Lazer: what
-// the other puts back is changed again while it is needed here.
+// Not for the APC, which has the published 1.0.3's plain lock here. ViceAntiAircraft does the same with the ammo it shares with the
+// Lazer: what the other puts back is changed again while it is needed here.
 // Seen in the game with 30 s (28/12/2026): missiles without a target were gone at 30.1 s, 4600 m away.
 namespace flight {
 const uint32_t kLong = 0x42340000u;  // 45 s
@@ -1181,7 +1181,7 @@ float keepSpeed(uintptr_t entity, float want, float& top) {
         const uintptr_t part = game::at<uintptr_t (*)(uint32_t)>(0x4DD11E0)(ridgway::u32(entity + 0x9C));
         if (!body || !part) return -1.f;
         top = *reinterpret_cast<const volatile float*>(body + 0x64);
-        if (top != kCeiling) {  // else ours already, or ViceSentry's
+        if (top != kCeiling) {  // else ours already, or ViceAntiAircraft's
             if (g_top <= 0.f) g_top = top;
             raise(body);
         }
@@ -1352,10 +1352,10 @@ void scriptMain() {
         const bool inApc = carModel == kApcModel || carModel == kRidgwayModel;  // short-range turret vehicles
         const bool antiAir = carModel == kRidgwayModel;
         const float reach = antiAir ? kAirRange : kRange;
-        const bool airLeft = carModel == kApcModel && sentry();  // aircraft are ViceSentry's there
+        const bool airLeft = carModel == kApcModel && antiAircraft();  // aircraft are ViceAntiAircraft's there
         if (g_dev) {
             static bool was = false;
-            if (airLeft != was) log(airLeft ? "in the APC, aircraft are left to ViceSentry" : "no longer in an APC with ViceSentry");
+            if (airLeft != was) log(airLeft ? "in the APC, aircraft are left to ViceAntiAircraft" : "no longer in an APC with ViceAntiAircraft");
             was = airLeft;
         }
         if (g_dev && now - said >= 3000) {
@@ -1384,7 +1384,7 @@ void scriptMain() {
         }
         pollProbes(now);
         if (!locksFrom(carModel, weapon)) {
-            if (picked && airLeft && weapon == kApcMissiles) dlog("drop: ViceSentry takes the lock");
+            if (picked && airLeft && weapon == kApcMissiles) dlog("drop: ViceAntiAircraft takes the lock");
             else if (picked) dlog("drop: weapon %08X does not lock", weapon);
             picked = 0;
             handTargetToGame(0);
@@ -1527,7 +1527,7 @@ void scriptMain() {
                                            : ENTITY::DOES_ENTITY_EXIST(target) && (pos = ENTITY::GET_ENTITY_COORDS(target, TRUE), true);
             Spot sp{};
             if (!here || healthOf(picked) < kMinHealth) { dlog("drop: lock wrecked or gone"); picked = 0; }
-            else if (airLeft && aircraft(picked)) picked = 0;  // ViceSentry has just been loaded
+            else if (airLeft && aircraft(picked)) picked = 0;  // ViceAntiAircraft has just been loaded
             else if (!spotOf(pos, at, sp, reach) || sp.cheb > kLeave) { dlog("drop: lock left the view"); picked = 0; }
             else if (inApc && dist(pos, at) > kApcLeave && !(antiAir && aircraft(picked))) { dlog("drop: too far for this vehicle"); picked = 0; }
             else {
