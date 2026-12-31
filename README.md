@@ -55,6 +55,12 @@ with:
 
 Search the open issues first: if yours is there, add your log to it instead of opening a new one.
 
+## Check out my other mods
+
+- [ViceNativeELS](https://github.com/paulohenriquekavasouza/vicenativeels)
+- [ViceUnbound](https://github.com/paulohenriquekavasouza/viceunbound)
+- [ViceUnbound for PS5](https://github.com/paulohenriquekavasouza/viceunboundps5)
+
 ## Credits
 
 - [ViceHook](sdk/vicehook) SDK, MIT, by Ethan Aldrich: `sdk/vicehook` with its license and notice.
