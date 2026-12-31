@@ -35,13 +35,18 @@ const uint64_t kLazerModel = 0x6C0088BE0B1440A1ull;
 const float kApcRange = 250.f;    // m
 const float kApcLeave = 300.f;    // m
 const float kAirRange = 8000.f;  // m: the Ridgway against aircraft, as an anti-air vehicle (a missile was seen flying 10 km)
-// ViceAntiAircraft locks aircraft from the APC. The game has one lock for both mods. Each says how it stands in a variable of the game's
-// process, taken back as it unloads: "1" the lock is its own, "0" it is not. In the APC ViceAntiAircraft decides which of the two has it.
-// Neither takes it before the other has let go.
+// ViceAntiAircraft locks aircraft from the APC and knows of nothing else. With it loaded this mod decides there whether the lock goes to
+// a ground vehicle, which it locks itself, or to an aircraft, which it leaves to the other. The game has one lock for both. Each says how
+// it stands in a variable of the game's process, taken back as it unloads: "0" the lock is not its own; "1" it is, or for this mod, it is
+// to be; "2", ViceAntiAircraft's alone: its zoom or its missile's view is open. This mod takes the lock once the other says "0".
 wchar_t antiAircraft() {  // what ViceAntiAircraft says, 0: not loaded
     wchar_t v[4];
     return GetEnvironmentVariableW(L"VICEANTIAIRCRAFT", v, 4) ? v[0] : 0;
 }
+// The aircraft it takes: this far, and seen this high over the horizon, a new one a little higher. The same numbers as there, or an
+// aircraft left to it could be one it does not lock.
+const float kLeftRange = 10000.f;                     // m
+const float kLeftLowest = 2.5f, kLeftLowestNew = 2.7f;  // degrees
 void say(bool mine) {
     static int said = -1;
     if (said == int(mine)) return;
@@ -50,11 +55,19 @@ void say(bool mine) {
 }
 // The only vehicles the mod locks from. The game shows its reticle for any vehicle weapon once it has a target, so without
 // this the Pumper's (firetruk2) water cannon locked too.
-// The APC has other weapons too: only its missile turret locks, and not while ViceAntiAircraft has the lock.
+// The APC has other weapons too: only its missile turret locks.
 const uint32_t kApcMissiles = 0x153CA05Fu;
 bool locksFrom(uint64_t model, uint32_t weapon) {
-    return model == kApcModel ? weapon == kApcMissiles && antiAircraft() != L'1' : model == kLazerModel || model == kRidgwayModel;
+    return model == kApcModel ? weapon == kApcMissiles : model == kLazerModel || model == kRidgwayModel;
 }
+// What the APC's missiles lock: numpad + goes through the three. Ground takes boats too.
+enum Mode { kHybrid, kAir, kGround, kModes };
+int g_mode = kHybrid;
+volatile bool g_modeKey = false;
+void onKey(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL wasDown, BOOL up) {
+    if (key == VK_ADD && !up && !wasDown) g_modeKey = true;
+}
+bool modeTakes(bool isAircraft) { return g_mode == kHybrid || (g_mode == kAir) == isAircraft; }
 // Smarter turret vehicles (APC, Ridgway): a vehicle driving at you is a threat and ranks up to kApproachBonus better (full
 // bonus at kApproachFull m/s of closing speed), and a lock within kHoldNear m stays until it is past kLeaveNear of the screen (the
 // turret swings fast up close, so the normal kLeave dropped near locks that were still in front of you).
@@ -175,6 +188,11 @@ bool project(const Vector3& at, float& sx, float& sy) {
     if (!GRAPHICS::GET_SCREEN_COORD_FROM_WORLD_COORD(at, reinterpret_cast<Any>(x), reinterpret_cast<Any>(y))) return false;
     sx = x[0]; sy = y[0];
     return sx >= 0.f && sx <= 1.f && sy >= 0.f && sy <= 1.f;
+}
+
+// How many degrees over the horizon you see it at.
+float degreesUp(const Vector3& at, const Vector3& me) {
+    return std::asin((std::max)(-1.f, (std::min)((at.z - me.z) / (std::max)(dist(at, me), 1.f), 1.f))) * 57.29578f;
 }
 
 // Where a point is on the screen: cheb 0 middle .. 1 the screen's edge (the larger of its two axes), off its distance from
@@ -725,13 +743,16 @@ void reticleLock(uintptr_t want) {
     }
 }
 
-// The vehicle (pointer) the reticle locks, 0: none. Whether the lock is there: it waits until ViceAntiAircraft has let go of its own.
-bool handTargetToGame(uintptr_t want) {
+// The vehicle (pointer) the reticle locks, 0: none. alone: ViceAntiAircraft is to lock nothing even so. Whether the lock is there: it
+// waits until ViceAntiAircraft has let go of its own.
+bool handTargetToGame(uintptr_t want, bool alone = false) {
     if (!game::ready()) return false;
     // ponytail: 0x142C2FA90's patch (holdCamera) went on in 0.9.0 and the camera still turned, so it stays off.
-    const bool take = want && antiAircraft() != L'1';
+    if (want || alone) say(true);
+    const wchar_t other = antiAircraft();
+    const bool take = want && other != L'1' && other != L'2';
     reticleLock(take ? want : 0);
-    say(take);
+    if (!want && !alone) say(false);
     return take;
 }
 
@@ -1280,7 +1301,9 @@ void scriptMain() {
     std::vector<Entity> around;
     Entity target{};  // the old scan's pick
     Entity gameLock{}, gameAim{};
-    uintptr_t picked = 0;                    // the vehicle locked, as a pointer (0: none)
+    uintptr_t picked = 0;                    // the vehicle chosen, as a pointer (0: none)
+    bool airLeft = false;                    // in the APC with ViceAntiAircraft: an aircraft chosen is left to it, any other is locked
+    const auto ours = [&] { return picked && !(airLeft && aircraft(picked)) ? picked : 0; };
     uintptr_t lastAimed = 0;
     float pickedAt = 0.f;
     int walked = 0;
@@ -1329,6 +1352,7 @@ void scriptMain() {
             ridgway::restore();
             flight::restore(flight::kLongMs, now);
             flight::watch(play, nullptr, nullptr, 0, false);
+            g_modeKey = false;  // on foot the key does nothing, now or later
             picked = 0;
             handTargetToGame(0);
             continue;
@@ -1340,19 +1364,21 @@ void scriptMain() {
         flight::tick(game::pointerOf(me), modelOf(car) == kApcModel, now);
         flight::restore(flight::kLongMs, now);
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
+        const uint64_t carModel = modelOf(car);
+        const wchar_t other = carModel == kApcModel ? antiAircraft() : 0;
+        airLeft = other != 0;
         {
             Vector3 p{};
-            const bool on = picked && (!game::poolOk || game::alive(picked)) && game::posOf(picked, p);
+            const bool on = ours() && (!game::poolOk || game::alive(picked)) && game::posOf(picked, p);
             flight::watch(play, &at, on ? &p : nullptr, on ? handleOf(picked) : 0, on && aircraft(picked));
         }
         float fov = CAM::GET_GAMEPLAY_CAM_FOV();
         if (!(fov > 10.f && fov < 120.f)) fov = 50.f;
         const float tanHalf = std::tan(fov * 0.5f * 0.0174533f);
-        const uint64_t carModel = modelOf(car);
         const bool inApc = carModel == kApcModel || carModel == kRidgwayModel;  // short-range turret vehicles
         const bool antiAir = carModel == kRidgwayModel;
-        const float reach = antiAir ? kAirRange : kRange;
-        const bool airLeft = carModel == kApcModel && antiAircraft();  // aircraft are ViceAntiAircraft's there
+        const bool farAir = antiAir || airLeft;  // aircraft are not held to the short range
+        const float reach = antiAir ? kAirRange : airLeft ? kLeftRange : kRange;
         if (g_dev) {
             static bool was = false;
             if (airLeft != was) log(airLeft ? "in the APC, aircraft are left to ViceAntiAircraft" : "no longer in an APC with ViceAntiAircraft");
@@ -1363,7 +1389,7 @@ void scriptMain() {
             log("vehicle %016llX weapon %08X in the air %d, pool %d, vehicles walked %d, locked %d at %.0f m, wanted %d, "
                 "worst scan %.1f ms, worst pool check %.1f ms, empty skipped %d, wrecks skipped %d, hidden skipped %d, switches %d, probes %d (seen %d, hidden %d, timed out %d, 0-status frames %d)",
                 static_cast<unsigned long long>(modelOf(car)), weapon, ENTITY::IS_ENTITY_IN_AIR(car) != FALSE, game::poolOk,
-                walked, picked != 0, pickedAt, PLAYER::GET_PLAYER_WANTED_LEVEL(me), worstScan, worstCheck, emptySkipped, wrecksSkipped, hiddenSkipped, switches, probeStarted,
+                walked, ours() != 0, pickedAt, PLAYER::GET_PLAYER_WANTED_LEVEL(me), worstScan, worstCheck, emptySkipped, wrecksSkipped, hiddenSkipped, switches, probeStarted,
                 probeSeen, probeHidden, probeTimedOut, probeZero);  // wanted: takes the ped
             for (int i = 0; i < game::drvCount; ++i) {
                 game::DrvStat& t = game::drvStat[i];
@@ -1384,12 +1410,25 @@ void scriptMain() {
         }
         pollProbes(now);
         if (!locksFrom(carModel, weapon)) {
-            if (picked && airLeft && weapon == kApcMissiles) dlog("drop: ViceAntiAircraft takes the lock");
-            else if (picked) dlog("drop: weapon %08X does not lock", weapon);
+            if (picked) dlog("drop: weapon %08X does not lock", weapon);
+            g_modeKey = false;
             picked = 0;
             handTargetToGame(0);
             continue;
         }
+        const bool modeKey = g_modeKey;
+        g_modeKey = false;
+        if (modeKey && carModel == kApcModel) {
+            g_mode = (g_mode + 1) % kModes;
+            const char* const names[kModes] = {"Lock-on: aircraft and ground", "Lock-on: aircraft only", "Lock-on: ground only"};
+            showNotification(names[g_mode]);
+            dlog("%s", names[g_mode]);
+        }
+        const bool groundOnly = airLeft && g_mode == kGround;
+        const auto takes = [&](uintptr_t ptr) {
+            if (carModel == kApcModel && !modeTakes(aircraft(ptr))) return false;
+            return other != L'2' || groundOnly;  // the zoom is on an aircraft: nothing takes the lock from it
+        };
         if (now - scanned >= kScanEvery) {
             scanned = now;
             LARGE_INTEGER t0, t1, hz;
@@ -1429,12 +1468,14 @@ void scriptMain() {
                 else if (aimed) dlog("game candidate: off screen or unreadable");
             }
             const auto consider = [&](uintptr_t ptr, const Vector3& pos, bool moving, const Entity& e, float closing) {
-                if (airLeft && aircraft(ptr)) return;
+                if (!takes(ptr)) return;
+                const bool air = aircraft(ptr);
+                if (airLeft && air && degreesUp(pos, at) < (ptr == was ? kLeftLowest : kLeftLowestNew)) return;
                 Spot sp;
                 const float d = dist(pos, at);
                 const float leave = inApc && d < kHoldNear ? kLeaveNear : kLeave;
                 if (!spotOf(pos, at, sp, reach) || sp.cheb > (ptr == aimed ? kCandidateEnter : ptr == was ? leave : kEnter)) return;
-                if (inApc && d > (ptr == was ? kApcLeave : kApcRange) && !(antiAir && aircraft(ptr))) return;  // spotOf already stops at reach
+                if (inApc && d > (ptr == was ? kApcLeave : kApcRange) && !(farAir && air)) return;  // spotOf already stops at reach
                 const float size = (std::max)(kBodyRadius / ((std::max)(d, 1.f) * tanHalf), kMinSize);
                 float score = sp.off / size + kNearWeight * (std::min)(d, kRange) / kRange;
                 if (inApc && closing > 0.f) score *= 1.f - kApproachBonus * (std::min)(closing / kApproachFull, 1.f);  // a threat
@@ -1504,7 +1545,7 @@ void scriptMain() {
             }
             if (picked && picked != was) {
                 Vector3 p{};
-                if (game::posOf(picked, p)) dlog("lock: vehicle type %d%s at %.0f m", typeOf(picked), aircraft(picked) ? " (aircraft)" : "", dist(p, at));
+                if (game::posOf(picked, p)) dlog("lock: vehicle type %d%s at %.0f m", typeOf(picked), !aircraft(picked) ? "" : airLeft ? " (aircraft), left to ViceAntiAircraft" : " (aircraft)", dist(p, at));
             }
             if (picked == was) { if (wasGood) rival = 0; } else {
                 rival = 0;
@@ -1527,9 +1568,10 @@ void scriptMain() {
                                            : ENTITY::DOES_ENTITY_EXIST(target) && (pos = ENTITY::GET_ENTITY_COORDS(target, TRUE), true);
             Spot sp{};
             if (!here || healthOf(picked) < kMinHealth) { dlog("drop: lock wrecked or gone"); picked = 0; }
-            else if (airLeft && aircraft(picked)) picked = 0;  // ViceAntiAircraft has just been loaded
+            else if (!takes(picked)) picked = 0;  // the mode has just changed, or the zoom has opened
+            else if (airLeft && aircraft(picked) && degreesUp(pos, at) < kLeftLowest) picked = 0;
             else if (!spotOf(pos, at, sp, reach) || sp.cheb > kLeave) { dlog("drop: lock left the view"); picked = 0; }
-            else if (inApc && dist(pos, at) > kApcLeave && !(antiAir && aircraft(picked))) { dlog("drop: too far for this vehicle"); picked = 0; }
+            else if (inApc && dist(pos, at) > kApcLeave && !(farAir && aircraft(picked))) { dlog("drop: too far for this vehicle"); picked = 0; }
             else {
                 targetDist = pickedAt = dist(pos, at);
                 if (aircraft(picked) && carModel != kApcModel) {
@@ -1540,8 +1582,9 @@ void scriptMain() {
                 }
             }
         }
-        flight::follow(picked, pickedAt, now);
-        const bool held = handTargetToGame(picked);
+        const uintptr_t mine = ours();
+        flight::follow(mine, pickedAt, now);
+        const bool held = handTargetToGame(mine, groundOnly);
         {  // red (locked): the game's locked tone, once per lock
             static int lastState = 3;
             static bool heldWas = false;
@@ -1554,7 +1597,7 @@ void scriptMain() {
 
         const bool shooting = PED::IS_PED_SHOOTING(me) != FALSE;
         if (shooting && !fireWas) dlog("fire: weapon %08X, mod target %d at %.0f m, health %.0f, reticle state %d", weapon,
-                                      picked != 0, pickedAt, picked ? healthOf(picked) : 0.f, reticleState());
+                                      mine != 0, pickedAt, mine ? healthOf(mine) : 0.f, reticleState());
         fireWas = shooting;
         if (shooting) flight::lastFired = play;
     }
@@ -1567,6 +1610,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
         DisableThreadLibraryCalls(module);
         g_self = module;
         scriptRegister(module, scriptMain);
+        keyboardHandlerRegister(onKey);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (!exiting) {  // unloaded with the game running: the next copy expects the game's own data and code
             SetEnvironmentVariableW(L"VICEREDLINE", nullptr);
@@ -1576,6 +1620,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID exiting) {
             flight::lowerAll();
             game::holdKeep(false);
         }
+        keyboardHandlerUnregister(onKey);
         scriptUnregister(module);
     }
     return TRUE;
